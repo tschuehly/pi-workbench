@@ -62,7 +62,7 @@ records it).
 | truncation | `truncated:true` in the child result details (8,000-char adapter budget) |
 | elapsed | launch → terminal receipt timestamps |
 | tool-call count | child session log, already parsed for status derivation |
-| quota consumed per provider window | `quota-axi --json` before and after, per window `windowSeconds`/`resetsAt` |
+| quota consumed per provider window | `node skills/model-orchestration/scripts/quota-snapshot-cache.mjs --force` before and after, per window `windowSeconds`/`resetsAt` |
 | actual binding, effort, quota admission, degraded telemetry | resolver receipt on the launch |
 | blinded judgment of the two results | one `independent-review` child, cross-family to *both* arms, given both results with model identity stripped and arm order randomized, asked which better answers the brief and what each missed |
 

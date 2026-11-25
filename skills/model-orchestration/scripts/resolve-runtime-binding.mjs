@@ -278,7 +278,7 @@ try {
   else {
     const cached = readCachedQuotaSnapshot();
     rawQuota = cached.stdout.trim() !== "" ? cached.stdout : undefined;
-    if (cached.status !== 0) quotaError = `quota snapshot unavailable: ${cached.stderr || `quota-axi exited with status ${cached.status}`}`;
+    if (cached.status !== 0) quotaError = `quota snapshot unavailable: ${cached.stderr || `provider usage exited with status ${cached.status}`}`;
   }
 } catch (error) {
   rawQuota = typeof error.stdout === "string" && error.stdout.trim() !== "" ? error.stdout : undefined;

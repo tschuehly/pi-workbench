@@ -145,12 +145,12 @@ test("P088 storage-guard: one low-disk notice before the lead's run, persisted a
 	await host.close();
 });
 
-test("P086 quota-check: a host command; check only by default; Keychain/sign-in repair only when the owner asks for it", async () => {
+test("P086 quota-check: a host command that reads Claude's provider-usage row and never repairs", async () => {
 	const { store, cwd } = family("quota");
 	const host = new ChatHost(store, cwd);
 	await host.ready;
 	assert.deepEqual((await host.call<{ name: string }[]>("commands")).map((c) => c.name), ["quota-check", "fast", "back"]);
-	assert.deepEqual(await host.call("command", { name: "quota-check", args: "bogus" }), { type: "done", message: "Usage: /quota-check [repair]" });
+	assert.deepEqual(await host.call("command", { name: "quota-check", args: "bogus" }), { type: "done", message: "Usage: /quota-check" });
 	assert.deepEqual(await host.call("command", { name: "autonomous-grill", args: "" }), { type: "unsupported", message: "/autonomous-grill is not available in Durable Chats yet" });
 	await host.close();
 
@@ -158,17 +158,13 @@ test("P086 quota-check: a host command; check only by default; Keychain/sign-in 
 	const report = (state: object) => JSON.stringify({ providers: [{ provider: "claude", state }] });
 	const runWith = (states: object[]) => async (command: string, args: string[]) => {
 		calls.push([command === process.execPath ? "node" : command, ...args.map((a) => a.split("/").at(-1))].join(" "));
-		return { code: 0, stdout: command === "claude" ? "" : report(states.shift() ?? {}), stderr: "" };
+		return { code: 0, stdout: report(states.shift() ?? {}), stderr: "" };
 	};
 	assert.equal(await quotaCheck("", runWith([{ status: "fresh" }])), "Claude quota telemetry is fresh.");
 	assert.match(await quotaCheck("", runWith([{ status: "unavailable", error: "offline" }])), /could not inspect telemetry: offline/);
 	calls.length = 0;
-	assert.match(await quotaCheck("", runWith([{ reason: "keychain_access_required" }])), /needs macOS Keychain access\. Run \/quota-check repair/);
-	assert.deepEqual(calls, ["node quota-snapshot-cache.mjs"], "no repair without the owner's explicit request");
-	calls.length = 0;
-	assert.match(await quotaCheck("repair", runWith([{ status: "auth_required" }, { status: "fresh" }])), /fresh and future startup checks will be non-interactive/);
-	assert.deepEqual(calls, ["node quota-snapshot-cache.mjs", "claude auth login", "node quota-snapshot-cache.mjs --refresh-keychain"]);
-	assert.match(await quotaCheck("bogus", runWith([{ status: "fresh" }])), /^Usage: \/quota-check \[repair\]/);
+	assert.match(await quotaCheck("", runWith([{ status: "auth_required", remedy: "/login anthropic" }])), /needs a Pi sign-in: run \/login anthropic/);
+	assert.deepEqual(calls, ["node quota-snapshot-cache.mjs"], "a check never starts a sign-in");
 });
 
 test("P073 activity: a running bash call shows in the Chat's shell activity and leaves it when it ends", async () => {

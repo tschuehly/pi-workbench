@@ -59,7 +59,8 @@ function repoPath(name) {
 }
 
 function quota() {
-  const r = sh("quota-axi --json", { timeout: 30_000 });
+  // A fresh provider-usage snapshot (Pi's sign-ins), not the ten-minute cache: campaigns measure before and after.
+  const r = sh(`node ${JSON.stringify(path.join(ROOT, "skills/model-orchestration/scripts/quota-snapshot-cache.mjs"))} --force`, { timeout: 30_000 });
   try {
     return JSON.parse(r.stdout).providers
       .filter((p) => ["claude", "codex", "copilot"].includes(p.provider))

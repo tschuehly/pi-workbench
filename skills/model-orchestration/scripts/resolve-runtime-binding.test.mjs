@@ -95,7 +95,7 @@ try {
   assert.equal(pass.modelBinding.model, "gpt-6-luna");
   assert.equal(pass.modelBinding.quotaSnapshot.relevantWindows.length, 1);
 
-  // quota-axi has no source for the ChatGPT sign-in behind `openai`, so its routes admit on absent telemetry.
+  // A snapshot without the ChatGPT row (no Pi sign-in) admits `openai` routes on absent telemetry.
   const noOpenAiQuotaPath = path.join(temp, "quota-no-openai.json");
   fs.writeFileSync(noOpenAiQuotaPath, JSON.stringify({ ...quota, providers: quota.providers.filter((provider) => provider.provider !== "openai") }));
   const noOpenAiQuota = JSON.parse(execFileSync(process.execPath, [resolver, "routine", "--model", "openai/gpt-6-luna", "--model-metadata", modelMetadataPath, "--quota", noOpenAiQuotaPath, "--catalog", catalogPath], { encoding: "utf8" }));
@@ -335,10 +335,12 @@ try {
 
   const fakeBin = path.join(temp, "bin");
   fs.mkdirSync(fakeBin);
-  fs.writeFileSync(path.join(fakeBin, "quota-axi"), `#!/usr/bin/env node\nprocess.stdout.write(${JSON.stringify(JSON.stringify(quota))});\nprocess.exit(1);\n`, { mode: 0o755 });
+  // A stand-in for packages/durable-pilot/src/provider-usage.ts, the snapshot the cache runs.
+  const fakeUsage = path.join(temp, "fake-provider-usage.cjs");
+  fs.writeFileSync(fakeUsage, `process.stdout.write(${JSON.stringify(JSON.stringify(quota))});\nprocess.exit(1);\n`);
   const salvaged = JSON.parse(execFileSync(process.execPath, [resolver, "coordination", "--catalog", catalogPath], {
     encoding: "utf8",
-    env: { ...process.env, PATH: `${fakeBin}${path.delimiter}${process.env.PATH ?? ""}`, PI_WORKBENCH_QUOTA_CACHE: path.join(temp, "salvaged-cache.json") },
+    env: { ...process.env, PI_WORKBENCH_PROVIDER_USAGE: fakeUsage, PI_WORKBENCH_QUOTA_CACHE: path.join(temp, "salvaged-cache.json") },
   }));
   assert.equal(salvaged.modelBinding.admission, "degraded-quota-telemetry");
   assert.equal(salvaged.modelBinding.quotaSnapshot.telemetryStatus, "unavailable");
@@ -377,10 +379,10 @@ try {
   assert.match(absent.stderr, /Pi model .* unavailable/);
 
   fs.writeFileSync(catalogPath, catalog);
-  fs.writeFileSync(path.join(fakeBin, "quota-axi"), `#!/usr/bin/env node\nsetTimeout(() => process.stdout.write(${JSON.stringify(JSON.stringify(quota))}), 1000);\n`, { mode: 0o755 });
+  fs.writeFileSync(fakeUsage, `setTimeout(() => process.stdout.write(${JSON.stringify(JSON.stringify(quota))}), 1000);\n`);
   const slowQuota = JSON.parse(execFileSync(process.execPath, [resolver, "routine", "--catalog", catalogPath], {
     encoding: "utf8",
-    env: { ...process.env, PATH: `${fakeBin}${path.delimiter}${process.env.PATH ?? ""}`, PI_WORKBENCH_QUOTA_CACHE: path.join(temp, "slow-quota-cache.json"), PI_WORKBENCH_ROUTING_TIMEOUT_MS: "20" },
+    env: { ...process.env, PI_WORKBENCH_PROVIDER_USAGE: fakeUsage, PI_WORKBENCH_QUOTA_CACHE: path.join(temp, "slow-quota-cache.json"), PI_WORKBENCH_ROUTING_TIMEOUT_MS: "20" },
   }));
   assert.equal(slowQuota.modelBinding.admission, "degraded-quota-telemetry");
   assert.match(slowQuota.modelBinding.quotaSnapshot.error, /timed out|ETIMEDOUT/i);
@@ -397,16 +399,16 @@ try {
 
   const cachePath = path.join(temp, "quota-cache.json");
   const callCountPath = path.join(temp, "quota-call-count");
-  fs.writeFileSync(path.join(fakeBin, "quota-axi"), `#!/usr/bin/env node\nconst fs = require("node:fs");\nconst countPath = ${JSON.stringify(callCountPath)};\nconst count = Number(fs.existsSync(countPath) ? fs.readFileSync(countPath, "utf8") : "0") + 1;\nfs.writeFileSync(countPath, String(count));\nprocess.stdout.write(${JSON.stringify(JSON.stringify(quota))});\n`, { mode: 0o755 });
+  fs.writeFileSync(fakeUsage, `const fs = require("node:fs");\nconst countPath = ${JSON.stringify(callCountPath)};\nconst count = Number(fs.existsSync(countPath) ? fs.readFileSync(countPath, "utf8") : "0") + 1;\nfs.writeFileSync(countPath, String(count));\nprocess.stdout.write(${JSON.stringify(JSON.stringify(quota))});\n`);
   fs.writeFileSync(catalogPath, catalog);
   const cachedEnv = {
     ...process.env,
-    PATH: `${fakeBin}${path.delimiter}${process.env.PATH ?? ""}`,
+    PI_WORKBENCH_PROVIDER_USAGE: fakeUsage,
     PI_WORKBENCH_QUOTA_CACHE: cachePath,
   };
   execFileSync(process.execPath, [resolver, "routine", "--catalog", catalogPath], { encoding: "utf8", env: cachedEnv });
   execFileSync(process.execPath, [resolver, "routine", "--catalog", catalogPath], { encoding: "utf8", env: cachedEnv });
-  assert.equal(fs.readFileSync(callCountPath, "utf8"), "1", "quota-axi should run at most once inside the ten-minute cache window");
+  assert.equal(fs.readFileSync(callCountPath, "utf8"), "1", "the provider-usage snapshot should run at most once inside the ten-minute cache window");
   const expiredCache = JSON.parse(fs.readFileSync(cachePath, "utf8"));
   expiredCache.checkedAt -= 10 * 60 * 1000;
   fs.writeFileSync(cachePath, JSON.stringify(expiredCache));

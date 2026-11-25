@@ -1,100 +1,62 @@
 # Provider usage panel
 
-**Status:** proposal, not started (2026-11-25).
+**Status:** implemented on branch `usage-panel` in Pi Workbench and the PI WEB fork, not yet tested or
+promoted (2026-11-25). Gemini is deferred.
 
-**Recommendation:** add a **Usage** side pane to the Workbench shell, next to Files. It shows the
-subscription limits for Codex, Claude, Grok, GitHub Copilot and Gemini. A Workbench-owned snapshot
-script fills it. The script reads Pi's own sign-ins from `~/.pi/agent/auth.json` and calls each
-provider's usage endpoint. Port the endpoint code from MIT-licensed pi packages; do not install them.
-Do not wrap CodexBar: its CLI returned no data for any of the five providers when Pi ran it.
+A gauge icon in the Workbench top bar opens a popover with the subscription limits of Codex, Claude,
+Grok and GitHub Copilot. The same snapshot replaces `quota-axi` for model routing and the Claude quota
+startup check. It reads Pi's own sign-ins from `~/.pi/agent/auth.json`; CodexBar is not needed.
 
-## What the owner sees
+## Pieces
 
-- Chat menu → **Usage** opens a pane beside the Chat, the same way **Files** does.
-- One row per provider: plan name, one bar for each limit window (e.g. Claude "5 h: 42 %, resets 14:10"
-  and "7 d: 63 %, resets Fri"), and credits where the provider reports them.
-- A provider without a Pi sign-in shows **Sign in needed** and the exact command, e.g.
-  `/login github-copilot`. A failed fetch shows its error and when the last good value was read.
-- A refresh button. Otherwise the pane reuses a cached snapshot that is at most 5 minutes old.
+| Piece | Where | Does |
+| --- | --- | --- |
+| Snapshot | `packages/durable-pilot/src/provider-usage.ts` | Fetches the four providers in parallel (10 s each) and prints one JSON snapshot in quota-axi's shape plus display fields |
+| Cache | `skills/model-orchestration/scripts/quota-snapshot-cache.mjs` | Runs the snapshot at most once per 10 minutes under a lock; `--force` refetches. Cache file `~/.cache/pi-workbench/provider-usage.json` |
+| Routing | `skills/model-orchestration/scripts/resolve-runtime-binding.mjs` | Unchanged logic; reads the cache as it read quota-axi |
+| Startup check | `extensions/quota-startup/`, Durable `/quota-check` | Claude's row; a missing sign-in names `/login anthropic`. The Keychain and `claude auth login` repair is gone |
+| Route | PI WEB fork `src/server/workbenchUsageRoutes.ts` | `GET /api/workbench/usage[?refresh=1]` runs the cache script from the checkout in `PI_WEB_DURABLE_HOST` |
+| Panel | PI WEB fork `src/client/src/components/WorkbenchUsagePanel.ts` | Gauge icon in both top bars of `WorkbenchWindowTabs`; reads only while open |
 
 ## Data source per provider
 
-| Provider | Endpoint (unofficial) | Credential | Port from |
+| Provider (`provider` id) | Request | Credential | Windows |
 | --- | --- | --- | --- |
-| Codex (ChatGPT plan) | `GET chatgpt.com/backend-api/wham/usage`: primary and secondary window, used %, reset time, credits | Pi `openai` OAuth (signed in now) | `@mtrojnar/pi-usage` 0.2.1, `@narumitw/pi-usage` |
-| Claude (Max/Pro) | `GET api.anthropic.com/api/oauth/usage`: 5-hour, 7-day and 7-day-Opus utilization and reset time | Pi `anthropic` OAuth (signed in now) | `@mtrojnar/pi-usage`; the existing `quota-snapshot-cache.mjs` 10-minute cache exists because this endpoint rate-limits |
-| Grok (SuperGrok) | `GET /v1/user`, then `GET /v1/billing?format=credits` (Grok Build billing surface) | Pi `xai-auth` or `xai` OAuth (not signed in) | `~/IdeaProjects/pi-xai-oauth/extensions/xai/usage.ts` (`/xai-usage`, already in Thomas's Pi packages) |
-| GitHub Copilot | `GET api.github.com/copilot_internal/user`: `quota_snapshots.premium_interactions`, reset date | Pi `github-copilot` OAuth (not signed in); possible fallback: `gh auth token` | `pi-copilot-usage` 1.0.0, `@latentminds/pi-quotas` |
-| Gemini (Gemini CLI plan) | `POST cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota` after `loadCodeAssist` finds the project: remaining fraction and reset per model | Pi `google-gemini-cli` OAuth (not signed in) | `@javargasm/pi-usage-bars` 0.2.1 |
+| Codex (`openai`, alias row `codex`) | `GET chatgpt.com/backend-api/wham/usage`, `ChatGPT-Account-Id` | Pi `openai-codex`, else `openai` OAuth | `rate_limit.primary_window` / `secondary_window`: `used_percent`, `reset_at`, `limit_window_seconds` (lane by length); `credits.balance` |
+| Claude (`claude`) | `GET api.anthropic.com/api/oauth/usage`, `anthropic-beta: oauth-2025-04-20` | Pi `anthropic` OAuth | `five_hour`, `seven_day` (or `seven_day_oauth_apps`), `seven_day_opus` → `model:opus`, `seven_day_sonnet` → `model:sonnet`; `extra_usage` cents |
+| Grok (`xai`) | `GET cli-chat-proxy.grok.com/v1/billing?format=credits`, `x-xai-token-auth: xai-grok-cli` | Pi `xai` OAuth (refreshable), else `xai-auth` (pi-xai-oauth; not refreshed here) | `config.creditUsagePercent` (else `onDemandUsed/onDemandCap`), reset `currentPeriod.end`; amounts are `{ val }` cents |
+| Copilot (`copilot`) | `GET api.github.com/copilot_internal/user`, `Authorization: token …`, VS Code editor headers | Pi `github-copilot` login's GitHub token (`refresh`), else `gh auth token` | `quota_snapshots.premium_interactions` / `chat` `percent_remaining`, `quota_reset_date` |
 
-Pi's `auth.json` currently holds only `anthropic` and `openai`. Copilot, Grok and Gemini start in
-the **Sign in needed** state until Thomas signs in to them in Pi.
+Status per row: `fresh`, `auth_required` (with the `/login …` remedy), `rate_limited` (HTTP 429,
+`Retry-After` in the message) or `unavailable`. One failing provider never hides the others.
 
-## Design
+## Tokens and refresh
 
-1. **Snapshot script.** `scripts/usage-snapshot.mjs` (Pi Workbench) fetches all five providers in
-   parallel, each with a 15-second timeout. It writes a normalized JSON file to
-   `~/.cache/pi-workbench/usage.json` (mode 0600). It uses the same lock-and-rename caching as
-   `skills/model-orchestration/scripts/quota-snapshot-cache.mjs`. Each entry holds `provider`,
-   `status` (`ok`, `sign-in-needed` or `error`), `plan`, `windows[]` (`label`, `usedPercent`,
-   `resetsAt`), optional `credits`, `checkedAt` and `error`. Tokens never enter the snapshot.
-   Expired tokens are refreshed through Pi's auth store and lock, as
-   `packages/durable-pilot/src/providers.ts` already does, so the script never races Pi's own writes.
-2. **Server route.** The PI WEB fork serves `GET /api/workbench/usage` (`?refresh=1` forces a
-   fetch). The route runs the script from the installed Workbench checkout and returns its JSON.
-   Credentials stay on the server.
-3. **Pane.** In the PI WEB fork, `WorkbenchApp.sidePane` grows from `"files"` to
-   `"files" | "usage"`. A new `workbench-usage-pane` renders the rows. It reuses the Files pane's
-   width, open and close behaviour, and the Chat-menu entry pattern.
-4. **One shared consumer.** Model orchestration reads the same snapshot. Today it reads two
-   sources, and neither works from Pi:
-   - `quota-axi`, which is not on `PATH`, so the Claude quota startup check
-     (`extensions/quota-startup`) cannot read telemetry;
-   - CodexBar's `widget-snapshot.json` (`references/checking.md`), which Pi's Node process cannot
-     read: macOS refuses the Group Container with "Operation not permitted".
+An OAuth login that expires within five minutes is refreshed through pi-ai's `Models.getAuth`, with
+`PiAuthStore` as the credential store. That is Pi's own `auth.json` lock and format, so Pi, Durable
+hosts and the snapshot refresh a rotating token only once. Tokens stay in the snapshot process: they
+are never written to the snapshot, the cache, errors or the browser.
 
-### Build order
+CodexBar, by contrast, never refreshes tokens it does not own. For Codex and Claude it delegates the
+refresh to the vendor CLI (`codex app-server`, `claude /status`), and it caches its own copies in its
+Keychain. Run from Pi, its CLI returned no data for any of these providers (no browser cookies, no
+`~/.codex/auth.json`, and macOS blocks Node from CodexBar's data folders).
 
-1. Snapshot script with Codex and Claude, plus one fixture test per provider parser. Done when
-   `node scripts/usage-snapshot.mjs --json` prints both live.
-2. Add Grok, Copilot and Gemini parsers. Done when each shows `sign-in-needed` without a login,
-   and `ok` after one.
-3. PI WEB route and pane. Done when the check-layout script passes at phone and desktop width.
-4. Point model orchestration at the snapshot, then retire the `quota-axi` dependency.
+## Refresh cadence
 
-## Options considered
+- The cache keeps a snapshot for 10 minutes, the window the routing resolver already used. CodexBar
+  defaults to an adaptive 2–30 minutes; older installs use 5 minutes, with a minimum of 1 minute.
+- The panel fetches only when opened. Its **Refresh** button forces a new snapshot.
+- Claude's usage endpoint returns 429 when polled too often. CodexBar then blocks background fetches
+  until `Retry-After` (5 minutes by default) and keeps the last values on screen as stale. Here a 429
+  shows as `rate_limited` until the next snapshot. Shortcut: the snapshot does not carry the last good
+  values forward; add that if 429s show up in practice.
 
-- **Wrap the CodexBar CLI, as `pi-codexbar` 1.0.6 does.** CodexBar 0.85.0 normalizes all five
-  providers into one schema, so it would need no endpoint code. Run from Pi, every one of the five
-  failed:
-  - Codex: "app-server closed stdout";
-  - Claude: "OAuth credentials not found" and "No Claude session key found in browser cookies";
-  - Copilot and Grok: "No available fetch strategy";
-  - Gemini: "Not logged in".
+## Not done
 
-  The CodexBar app has its own logins, and macOS blocks Node from reading its data folders. To work,
-  this option needs separate CodexBar CLI logins and a macOS permission grant, and the panel would
-  then depend on a third-party menu-bar app.
-- **Install existing pi packages as they are.** None of them covers all five providers.
-  `@latentminds/pi-quotas` 0.5.0 covers four (no Gemini). `@javargasm/pi-usage-bars` covers Codex,
-  Claude and Gemini. The packages draw a terminal footer or `/usage` text, so a Workbench panel
-  cannot show their output. They also attach to Pi extension hooks, which reach Durable Chats only
-  through the Durable host. Installing several would stack overlapping footers and fetch each
-  endpoint several times.
-- **Pi extension plus PI WEB plugin panel.** PI WEB has application panels for its plugin shell,
-  but the Workbench shell does not compose plugin panels (`docs/integrations/pi-web/reuse-boundary.md`).
-  That would bring back the plugin-composed layout the Workbench plan dropped.
-
-## Risks
-
-- All five endpoints are unofficial and can change without notice. Each parser fails on its own and
-  shows its error; the other rows keep working.
-- Claude's usage endpoint rate-limits. Keep the cache at 5 minutes or longer, and never poll while
-  the pane is closed.
-- Refreshing tokens writes `auth.json`. Use only Pi's auth store and its lock.
-
-## Open questions
-
-1. **Placement:** side pane from the Chat menu (proposed), or an always-visible strip in the tab bar.
-2. **Copilot fallback:** whether to use the `gh` CLI token when Pi has no Copilot sign-in.
-3. **Gemini plan:** Gemini CLI (Code Assist) quota only, or Antigravity as well.
+- Gemini (deferred by Thomas). Its source would be `cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota`
+  with a Pi `google-gemini-cli` login, as `@javargasm/pi-usage-bars` does.
+- Grid layout with tiles has no top bar, so the icon is not reachable there.
+- Muse quota for review panels still reads CodexBar's widget file (`references/checking.md`).
+- Copilot free-tier fallback keys (`monthly_quotas`, `limited_user_quotas`) are not read.
+- Nothing was run: no unit tests, no live trial, no `check-layout` screenshots.

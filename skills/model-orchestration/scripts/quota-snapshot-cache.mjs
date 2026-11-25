@@ -15,7 +15,7 @@ export function readCachedQuotaSnapshot(options = {}) {
   const cachePath = options.cachePath ?? process.env.PI_WORKBENCH_QUOTA_CACHE ?? defaultCachePath();
   const maxAgeMs = options.maxAgeMs ?? QUOTA_CACHE_MAX_AGE_MS;
   const now = options.now ?? (() => Date.now());
-  const run = options.run ?? (() => runQuotaAxi(options.quotaArgs ?? ["--json"]));
+  const run = options.run ?? runProviderUsage;
   const force = options.force === true;
 
   const cached = force ? undefined : readFreshCache(cachePath, maxAgeMs, now());
@@ -38,11 +38,15 @@ export function readCachedQuotaSnapshot(options = {}) {
 
 function defaultCachePath() {
   const root = process.env.XDG_CACHE_HOME ?? path.join(os.homedir(), ".cache");
-  return path.join(root, "pi-workbench", "quota-axi.json");
+  return path.join(root, "pi-workbench", "provider-usage.json");
 }
 
-function runQuotaAxi(args) {
-  const result = spawnSync("quota-axi", args, { encoding: "utf8", timeout: QUOTA_COMMAND_TIMEOUT_MS });
+// Pi Workbench's native snapshot (Codex, Claude, Grok, Copilot) from Pi's own sign-ins; it replaced quota-axi.
+// PI_WORKBENCH_PROVIDER_USAGE replaces it with another node script (tests).
+const PROVIDER_USAGE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../packages/durable-pilot/src/provider-usage.ts");
+
+function runProviderUsage() {
+  const result = spawnSync(process.execPath, [process.env.PI_WORKBENCH_PROVIDER_USAGE || PROVIDER_USAGE], { encoding: "utf8", timeout: QUOTA_COMMAND_TIMEOUT_MS });
   return {
     status: Number.isInteger(result.status) ? result.status : 1,
     stdout: result.stdout ?? "",
@@ -102,14 +106,12 @@ function acquireLock(lockPath, now) {
 }
 
 if (path.resolve(process.argv[1] ?? "") === fileURLToPath(import.meta.url)) {
-  const refreshKeychain = process.argv[2] === "--refresh-keychain" && process.argv.length === 3;
-  if (process.argv.length > (refreshKeychain ? 3 : 2)) {
-    console.error("usage: quota-snapshot-cache.mjs [--refresh-keychain]");
+  const force = process.argv[2] === "--force" && process.argv.length === 3;
+  if (process.argv.length > (force ? 3 : 2)) {
+    console.error("usage: quota-snapshot-cache.mjs [--force]");
     process.exit(2);
   }
-  const result = readCachedQuotaSnapshot(refreshKeychain
-    ? { force: true, quotaArgs: ["--allow-keychain-prompt", "--json"] }
-    : undefined);
+  const result = readCachedQuotaSnapshot({ force });
   if (result.stdout) process.stdout.write(result.stdout);
   if (result.stderr) process.stderr.write(result.stderr);
   process.exitCode = result.status;

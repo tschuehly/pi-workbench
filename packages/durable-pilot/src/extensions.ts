@@ -11,7 +11,7 @@ import type { Message } from "@earendil-works/pi-ai";
 import { AgentDoc, type Conversation, type ConversationId, defineExtension, type DocumentReader, hook, type ToolRegistration, ToolTask } from "@earendil-works/pi-durable";
 import { defineDoc } from "./store-schema.ts";
 import { blockTmpWrite, piTmpDir, sweep, warnTmpBash } from "../../../extensions/pi-tmp/pitmp.mjs";
-import { checkClaudeQuota, isRepairableQuotaStatus, noticeForQuotaCheck, repairClaudeQuota } from "../../../extensions/quota-startup/check.mjs";
+import { checkClaudeQuota, noticeForQuotaCheck } from "../../../extensions/quota-startup/check.mjs";
 import { CUSTOM_TYPE as STORAGE_CUSTOM_TYPE, freeGb, lowDiskNotice } from "../../../extensions/storage-guard/guard.mjs";
 import { context } from "./host.ts";
 
@@ -133,7 +133,7 @@ export async function storagePreflight(conversation: Conversation): Promise<bool
 
 export type CommandResult = { type: "done"; message?: string };
 
-const QUOTA_DESCRIPTION = "Check Claude quota telemetry; /quota-check repair starts Claude sign-in or Keychain repair";
+const QUOTA_DESCRIPTION = "Check Claude quota telemetry (Pi's anthropic sign-in)";
 
 export const COMMANDS = [{ name: "quota-check", description: QUOTA_DESCRIPTION }] as const;
 
@@ -148,31 +148,16 @@ type Run = (command: string, args: string[]) => Promise<{ code: number; stdout: 
 /** pi.exec's contract: resolves with the exit code; rejects only when the command cannot start. */
 const exec: Run = (command, args) =>
 	new Promise((resolve, reject) => {
-		execFile(command, args, { timeout: command === "claude" ? 180_000 : 30_000, encoding: "utf8" }, (error, stdout, stderr) => {
+		execFile(command, args, { timeout: 30_000, encoding: "utf8" }, (error, stdout, stderr) => {
 			if (error !== null && typeof error.code !== "number" && error.killed !== true) reject(error);
 			else resolve({ code: error === null ? 0 : typeof error.code === "number" ? error.code : 1, stdout, stderr });
 		});
 	});
 
-/**
- * `/quota-check`: the legacy check and notices. Repair (Claude sign-in, a macOS Keychain prompt) needs the owner's
- * attended confirmation, so it runs only on an explicit `/quota-check repair`, never at open or recovery.
- */
+/** `/quota-check`: Claude's row of the provider-usage snapshot; a missing sign-in names `/login anthropic`. */
 export async function quotaCheck(args: string, run: Run): Promise<string> {
-	const mode = args.trim();
-	if (mode !== "" && mode !== "repair") return "Usage: /quota-check [repair]";
-	type Check = { status: string; diagnostic?: string };
-	const check = (await checkClaudeQuota(run)) as Check;
+	if (args.trim() !== "") return "Usage: /quota-check";
+	const check = (await checkClaudeQuota(run)) as { status: string; diagnostic?: string };
 	const notice = noticeForQuotaCheck(check, true) as { message: string } | undefined;
-	if (notice !== undefined) return notice.message;
-	if (!isRepairableQuotaStatus(check.status)) return `Claude quota status: ${check.status}`;
-	const signIn = check.status === "sign-in-required";
-	if (mode !== "repair")
-		return signIn
-			? "Claude quota sign-in required. Run /quota-check repair to open Claude sign-in now, then request persistent macOS Keychain access."
-			: "Claude quota needs macOS Keychain access. Run /quota-check repair to request persistent Keychain access now; choose “Always Allow” in the system prompt.";
-	const repaired = (await repairClaudeQuota(run, check.status)) as Check;
-	return repaired.status === "fresh"
-		? "Claude quota telemetry is fresh and future startup checks will be non-interactive."
-		: `Claude quota repair did not complete: ${repaired.diagnostic ?? "unknown error"}\nRun claude auth login, then /quota-check.`;
+	return notice?.message ?? `Claude quota status: ${check.status}`;
 }
