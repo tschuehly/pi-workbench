@@ -198,15 +198,17 @@ test("warm cache follows deletion and recreation", async (t) => {
   assert.deepEqual((await store.list()).map((summary) => summary.id), ["ws-2"]);
 });
 
-test("warm trusted reads still wait for another lock owner", async (t) => {
-  const { directory, store } = await fixture(t, { lockTimeoutMs: 60 });
-  await store.list();
+test("reads see the committed snapshot while a lock blocks writes", async (t) => {
+  const { directory, adapter, store } = await fixture(t, { lockTimeoutMs: 0 });
   await mkdir(join(directory, ".workstreams.lock"));
-  for (const read of [() => store.list(), () => store.inspect("ws-1"), () => store.watch()]) {
-    await assert.rejects(read(), (error) => error.code === "STORE_BUSY");
-  }
+  assert.equal((await store.list())[0].title, "Alpha");
+  assert.equal((await store.inspect("ws-1")).revision, 1);
+  assert.equal((await store.watch()).events.length, 1);
+  assert.equal(await adapter.transaction((db) => db.nextSequence, { readOnly: true }), 2);
+  await assert.rejects(store.append(retitle(1, "Beta")), (error) => error.code === "STORE_BUSY");
   await rm(join(directory, ".workstreams.lock"), { recursive: true });
-  assert.equal((await store.list()).length, 1);
+  await store.append(retitle(1, "Beta"));
+  assert.equal((await store.list())[0].title, "Beta");
 });
 
 test("writes compact JSON that old pretty-printed stores and readers interchange", async (t) => {

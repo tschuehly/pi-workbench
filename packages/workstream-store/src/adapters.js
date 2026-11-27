@@ -59,26 +59,23 @@ export class FileWorkstreamAdapter {
     this.eventRetention = eventRetention;
     this.lockTimeoutMs = lockTimeoutMs;
     this.queue = Promise.resolve();
-    // Last validated file generation, lent only to TRUSTED_READ callbacks and revalidated under the lock.
+    // Last validated file generation, lent only to TRUSTED_READ callbacks and checked against each opened file.
     this.generation = null;
   }
 
   transaction(callback, options = {}) {
     const { readOnly = false } = options;
-    const trusted = readOnly && options[TRUSTED_READ] === true;
+    // Atomic rename publishes a complete snapshot. Readers need neither the writer lock nor its local queue.
+    if (readOnly) return this.#readSnapshot(callback, options[TRUSTED_READ] === true);
     const operation = this.queue.then(async () => {
       await mkdir(this.directory, { recursive: true, mode: 0o700 });
       await this.acquireLock();
       try {
-        if (!readOnly) this.generation = null;
-        const database = trusted ? await this.readTrustedDatabase() : await this.readDatabase();
-        const result = await callback(database);
-        if (!readOnly) await this.writeDatabase(database);
-        // Trusted Store callbacks already detach their results from the generation.
-        return trusted ? result : clone(result);
-      } catch (error) {
         this.generation = null;
-        throw error;
+        const database = await this.readDatabase();
+        const result = await callback(database);
+        await this.writeDatabase(database);
+        return clone(result);
       } finally {
         await rm(this.lockDirectory, { recursive: true, force: true });
       }
@@ -87,7 +84,18 @@ export class FileWorkstreamAdapter {
     return operation;
   }
 
-  // Caller must hold the lock. Reuses the cached generation only while the open file keeps the same
+  async #readSnapshot(callback, trusted) {
+    try {
+      const result = await callback(trusted ? await this.readTrustedDatabase() : await this.readDatabase());
+      // Trusted Store callbacks already detach their results from the generation.
+      return trusted ? result : clone(result);
+    } catch (error) {
+      this.generation = null;
+      throw error;
+    }
+  }
+
+  // Reuses the cached generation only while the open file keeps the same
   // identity, size, mtime, and ctime; any change, deletion, or read error drops it.
   async readTrustedDatabase() {
     let handle;

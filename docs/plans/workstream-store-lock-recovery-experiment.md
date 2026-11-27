@@ -1,6 +1,6 @@
 # Workstream Store lock recovery experiment
 
-Status: approved revised experiment plan; implementation not started. Independent review rejected the earlier replaceable active-lock design because POSIX path operations provide no compare-and-swap: a delayed stale-owner rename can displace a live successor. This plan uses an OS-released SQLite transaction lock instead.
+Status: write recovery deferred. The [SQLite experiment](https://github.com/tschuehly/pi-workbench/pull/16) stopped in phase 2 after exceeding the contention time limit; it is not ready to install. Reads use the atomically replaced JSON file without waiting for writers. The remaining plan applies to writers only. Independent review rejected the earlier replaceable active-lock design because POSIX path operations provide no compare-and-swap: a delayed stale-owner rename can displace a live successor. This plan uses an OS-released SQLite transaction lock instead.
 
 ## Outcome
 
@@ -49,7 +49,7 @@ Use Node's `node:sqlite` `DatabaseSync` against `.workstreams-lock.sqlite`:
 
 SQLite's OS lock, not PID, age, descriptor inspection, or model judgment, owns liveness. Process exit releases it. Code 5 maps to `STORE_BUSY`; each synchronous attempt must return immediately, and the async loop keeps timers/HTTP/WebSockets responsive. Require Node >=24.13.0 in root and package `engines`, probe that floor (accepting its explicit experimental-SQLite warning), and add `LOCK_COORDINATOR_UNAVAILABLE` for missing `node:sqlite`/unsupported locking rather than calling intact JSON corrupt. Malformed marker/database content retains the Store corruption boundary. Never fall back to the anonymous-directory protocol.
 
-Preserve cross-process exclusion for reads and writes. Do not move Workstream content into SQLite, add a daemon, inspect/signal unrelated processes, or infer safety from elapsed age.
+Preserve cross-process exclusion between writers; reads take no lock. Do not move Workstream content into SQLite, add a daemon, inspect/signal unrelated processes, or infer safety from elapsed age.
 
 ### Legacy attended repair
 
@@ -76,7 +76,7 @@ Exit: old and new acquisition cannot both enter, and malformed/unsupported stora
 
 ### Phase 2 — Transaction integration
 
-1. Acquire `BEGIN IMMEDIATE` before every adapter transaction, including reads.
+1. Acquire `BEGIN IMMEDIATE` before each write transaction, never for a read-only snapshot.
 2. Map SQLite code 5 through zero-timeout attempts and async sleeps to `STORE_BUSY` within `lockTimeoutMs` plus one retry-interval tolerance. Assert a 25 ms timer fires during a contended wait.
 3. Preserve the original transaction error if rollback/close also fails; attach cleanup diagnostics without masking outcome.
 4. Keep JSON temporary-file sync and atomic rename unchanged.
@@ -103,13 +103,13 @@ Use bounded child processes for:
 8. legacy holder blocks migration; after in-place migration an old adapter cannot acquire and therefore cannot reach its `finally`;
 9. concurrent PI WEB-style watch and terminal-style append loops;
 10. two adapters in one process while a timer/HTTP-style callback remains responsive;
-11. read/write exclusion and complete-old-or-complete-new JSON observations;
+11. writer/writer exclusion and complete-old-or-complete-new lock-free JSON observations;
 12. interrupted SQLite journal recovery;
 13. same-run token plus observed child-exit initialization recovery, and refusal of foreign token/PID/age-only recovery;
 14. attended migration confirmation and refusal cases;
 15. Node-floor capability and `LOCK_COORDINATOR_UNAVAILABLE` mapping.
 
-After every case validate `workstreams.json`, prove at most one callback entered the critical section, and inventory marker initialization, database/journal, legacy evidence, and JSON temporaries.
+After every case validate `workstreams.json`, prove at most one writer entered the critical section at a time, and inventory marker initialization, database/journal, legacy evidence, and JSON temporaries.
 
 ### Phase 5 — Compatibility and promotion judgment
 
@@ -137,7 +137,7 @@ Tests use `mkdtemp()`, bounded deadlines, and retained paths only on failure. No
 - a live owner is never displaced;
 - every contender acquires or receives `STORE_BUSY` within bounds;
 - in-place marker migration continuously excludes old adapters, and old/new protocols cannot enter together;
-- reads and writes retain cross-process exclusion;
+- writers retain cross-process exclusion; reads do not wait for the writer lock;
 - JSON replacement remains atomic across crashes;
 - malformed, unsupported, foreign, or ambiguous state fails closed;
 - initialization reconciliation and legacy migration mutate only proven temporary/confirmed paths.
