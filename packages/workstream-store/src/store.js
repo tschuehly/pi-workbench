@@ -78,12 +78,10 @@ export class WorkstreamStore {
   async list(query = {}) {
     validateQuery(query, this.limits);
     return this.adapter.transaction((database) => {
-      const summaries = Object.values(database.workstreams)
-        .map(({ ledger }) => rebuildSnapshot(ledger))
+      const summaries = sortedSnapshots(database)
         .filter((snapshot) => query.includeClosed === true || !snapshot.closed)
         .filter((snapshot) => !query.sessionId || snapshot.sessions.some((session) => session.id === query.sessionId && session.status !== "visiting"))
         .filter((snapshot) => !query.text || snapshot.title.toLocaleLowerCase().includes(query.text.toLocaleLowerCase()))
-        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id))
         .map(toSummary);
       return clone(summaries);
     }, { readOnly: true, [TRUSTED_READ]: true });
@@ -357,6 +355,21 @@ function timestamp(clock) {
   const date = value instanceof Date ? value : new Date(value);
   if (Number.isNaN(date.valueOf())) fail("INVALID_CLOCK", "clock returned an invalid date");
   return date.toISOString();
+}
+
+// Keyed on the database object: the file adapter lends the same object only while the file is
+// unchanged, and every write reads a fresh one, so a store change always misses this cache.
+const snapshotCache = new WeakMap();
+
+function sortedSnapshots(database) {
+  let snapshots = snapshotCache.get(database);
+  if (!snapshots) {
+    snapshots = Object.values(database.workstreams)
+      .map(({ ledger }) => rebuildSnapshot(ledger))
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id));
+    snapshotCache.set(database, snapshots);
+  }
+  return snapshots;
 }
 
 function toSummary(snapshot) {

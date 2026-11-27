@@ -227,3 +227,29 @@ test("writes compact JSON that old pretty-printed stores and readers interchange
   assert.equal(JSON.parse(rewritten).formatVersion, 1);
   assert.deepEqual(JSON.parse(rewritten).idempotency[next.idempotencyKey].receipt, next);
 });
+
+test("list reuses built summaries until the store changes", async (t) => {
+  const { adapter, store } = await fixture(t);
+  const builds = { count: 0 };
+  const seen = new WeakSet();
+  const transaction = adapter.transaction.bind(adapter);
+  // Every list build reads database.workstreams once; a reused build reads nothing.
+  adapter.transaction = (callback, options) => transaction((database) => {
+    if (!seen.has(database)) {
+      seen.add(database);
+      const { workstreams } = database;
+      Object.defineProperty(database, "workstreams", { get: () => (builds.count += 1, workstreams), configurable: true, enumerable: true });
+    }
+    return callback(database);
+  }, options);
+  await store.list();
+  await store.list({ text: "alp" });
+  assert.equal(builds.count, 1);
+  await store.append(retitle(1, "Beta"));
+  builds.count = 0;
+  assert.equal((await store.list())[0].title, "Beta");
+  assert.equal(builds.count, 1);
+  await store.close({ workstreamId: "ws-1", expectedRevision: 2, idempotencyKey: "close-1", producer: "owner" });
+  assert.deepEqual(await store.list(), []);
+  assert.equal((await store.list({ includeClosed: true }))[0].closed, true);
+});
