@@ -42,6 +42,7 @@ import { defineDoc } from "./store-schema.ts";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { redactingRegistry, wrapProvider } from "./redact.ts";
 import { type Faults, type OpenedStore, openStore, type Synchronous } from "./store.ts";
+import { timed } from "./host-start.ts";
 
 export const context: Context = BACKGROUND_CONTEXT;
 export const MODEL = { provider: "faux", modelId: "faux-1" } as const;
@@ -468,11 +469,11 @@ export async function openHost(dir: string, options: HostOptions = {}): Promise<
 	chmodSync(dir, 0o700);
 	const work = join(dir, "work");
 	mkdirSync(work, { recursive: true, mode: 0o700 });
-	const store = await openStore(join(dir, "session.sqlite"), {
+	const store = await timed("store.open", () => openStore(join(dir, "session.sqlite"), {
 		...(options.synchronous === undefined ? {} : { synchronous: options.synchronous }),
 		...(options.fullfsync === undefined ? {} : { fullfsync: options.fullfsync }),
 		...(options.faults === undefined ? {} : { faults: options.faults }),
-	});
+	}));
 	const faux = fauxProvider(options.faux ?? {});
 	const models = createModels(options.credentials === undefined ? undefined : { credentials: options.credentials });
 	models.setProvider(wrapProvider(options.provider === undefined ? faux.provider : options.provider(faux.provider), options.providerOptions));
@@ -481,7 +482,7 @@ export async function openHost(dir: string, options: HostOptions = {}): Promise<
 	registry.install(ReconcileGuard);
 	for (const extension of options.extensions ?? []) registry.install(extension);
 	const reports: { type: string; message: string; task?: TaskId }[] = [];
-	const harness = await HarnessFactory.open(
+	const harness = await timed("harness.open", () => HarnessFactory.open(
 		store.storage,
 		{
 			models,
@@ -502,7 +503,7 @@ export async function openHost(dir: string, options: HostOptions = {}): Promise<
 			},
 		},
 		context,
-	);
+	));
 	const reserved = await harness.root(context, { agent: options.rootAgent ?? { model: MODEL } });
 	const active = (await harness.snapshot(BranchesDoc, context))?.active ?? null;
 	const root = active === null ? reserved : ((await harness.conversation(active, context)) ?? reserved);

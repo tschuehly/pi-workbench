@@ -21,8 +21,9 @@
 //   `before_agent_start`, `agent_settled` and `session_shutdown` reach the packages' handlers; their return values are not applied.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { isAbsolute, join, resolve } from "node:path";
+import { timed } from "./host-start.ts";
 import type { JsonValue } from "@earendil-works/chord/json";
 import type { Api, Model, Models } from "@earendil-works/pi-ai";
 import { type Conversation, type ConversationId, type Cursor, defineExtension, type DocumentReader, type ToolRegistration } from "@earendil-works/pi-durable";
@@ -237,22 +238,23 @@ export class PiPackages {
 		const pi = await import("@earendil-works/pi-coding-agent");
 		const settingsManager = pi.SettingsManager.create(options.cwd, options.agentDir, { projectTrusted: false });
 		const manager = new pi.DefaultPackageManager({ cwd: options.cwd, agentDir: options.agentDir, settingsManager });
-		const resolved = await manager.resolve(async () => "skip");
+		const resolved = await timed("packages.resolve", () => manager.resolve(async () => "skip"));
 		const enabled = resolved.extensions.filter((r) => r.enabled && r.metadata.scope === "user")
 			.map((r) => ({ path: r.path, name: packageName(r.metadata.packageRoot, options.emit) }));
 		const of = (names: string[]) => enabled.filter((r) => r.name !== undefined && names.includes(r.name)).map((r) => r.path);
+		const names = new Map(enabled.map((r) => [r.path, r.name ?? r.path]));
 		mkdirSync(options.scratch, { recursive: true, mode: 0o700 });
 		// The scratch directory as cwd and agent dir: only the given paths load, no project or global extensions. Provider
 		// packages load apart, so nothing of theirs but the providers reaches the Chat.
 		const events = pi.createEventBus();
 		registerMonitorPolicy(events, () => options.monitorFullAccess(packages.#calls.getStore()?.caller));
-		const loaded = await pi.discoverAndLoadExtensions(of(BOUND_PACKAGES), options.scratch, options.scratch, events);
+		const loaded = await loadTimed(pi, of(BOUND_PACKAGES), options.scratch, events, names);
 		const failed = (load: typeof loaded) => {
 			for (const failure of load.errors) options.emit({ type: "session.diagnostic", message: `Package extension ${failure.path} failed to load: ${redact(failure.error)}` });
 		};
 		const pending = (load: typeof loaded) => (load.runtime as unknown as { pendingProviderRegistrations: ProviderRegistration[] }).pendingProviderRegistrations.map(({ name, config }) => ({ name, config }));
 		const loadProviders = async () => {
-			const load = await pi.discoverAndLoadExtensions(of(PROVIDER_PACKAGES), options.scratch, options.scratch);
+			const load = await loadTimed(pi, of(PROVIDER_PACKAGES), options.scratch, pi.createEventBus(), names);
 			failed(load);
 			return pending(load);
 		};
@@ -658,6 +660,36 @@ export class PiPackages {
 	settled(): Promise<void> {
 		return this.#queue;
 	}
+}
+
+type Pi = typeof import("@earendil-works/pi-coding-agent");
+type Loaded = Awaited<ReturnType<Pi["discoverAndLoadExtensions"]>>;
+
+/**
+ * `discoverAndLoadExtensions(paths, scratch, scratch, events)` with a `[host-start]` line per extension: the same Pi
+ * loader (`loadExtensions`, one shared runtime and event bus, in order), one path at a time. The SDK exports only the
+ * all-at-once call, so its loader module is imported by file; when it is missing, a path is not a plain absolute file,
+ * or the scratch folder holds extensions Pi would discover, the all-at-once call runs, timed as a whole.
+ */
+export async function loadTimed(pi: Pi, paths: string[], scratch: string, events: ReturnType<Pi["createEventBus"]>, names: ReadonlyMap<string, string> = new Map()): Promise<Loaded> {
+	const loader = (await import(new URL("./core/extensions/loader.js", import.meta.resolve("@earendil-works/pi-coding-agent")).href).catch(() => undefined)) as
+		| { loadExtensions?: (paths: string[], cwd: string, events: unknown, runtime: unknown) => Promise<Loaded> }
+		| undefined;
+	const load = loader?.loadExtensions;
+	const plain = (path: string) => isAbsolute(path) && resolve(path) === path && existsSync(path) && !statSync(path).isDirectory();
+	const discovered = [join(scratch, pi.CONFIG_DIR_NAME, "extensions"), join(scratch, "extensions")].some((dir) => existsSync(dir));
+	if (load === undefined || discovered || !paths.every(plain) || new Set(paths).size !== paths.length)
+		return timed("extensions.load", () => pi.discoverAndLoadExtensions(paths, scratch, scratch, events), `all=${paths.length}`);
+	const runtime = pi.createExtensionRuntime();
+	const warnings: NonNullable<Loaded["warnings"]> = [];
+	const result: Loaded = { extensions: [], errors: [], warnings, runtime };
+	for (const path of paths) {
+		const one = await timed("extension.load", () => load([path], resolve(scratch), events, runtime), names.get(path) ?? path);
+		result.extensions.push(...one.extensions);
+		result.errors.push(...one.errors);
+		warnings.push(...(one.warnings ?? []));
+	}
+	return result;
 }
 
 function packageName(root: string | undefined, emit: PackageOptions["emit"]): string | undefined {

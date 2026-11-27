@@ -22,6 +22,8 @@
 // automatic upgrade), the host first stops admitting input and closes only if nothing but restart-surviving work runs;
 // otherwise it answers `{ closed: false, busy }` and keeps running. The host exits after `close` or on SIGTERM/SIGINT, and an IPC host also when its daemon goes away (disconnect),
 // closing the store gracefully first. A socket host stays when its daemon goes away.
+// First: takes the entry time before the other imports evaluate.
+import { startMark, startMarks, timed } from "./host-start.ts";
 import { createHash } from "node:crypto";
 import { chmodSync, lstatSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -45,6 +47,8 @@ import type { SpawnResult } from "./spawn-session.ts";
 import { isLiveReview } from "./chat-message.ts";
 
 type Request = { id: number; method: string; params?: Record<string, unknown> };
+
+startMarks();
 
 const { values } = parseArgs({
 	options: {
@@ -97,10 +101,10 @@ const tps = values["faux-tps"] === undefined ? undefined : Number(values["faux-t
 const chatId = values["session-id"] ?? values.store;
 /** Set once the orderly shutdown below is in place: an Atelier takeover from another Chat closes this host only then. */
 let releasable = false;
-const host = await openChatHost({
-	dir: values.store,
-	cwd: values.cwd,
-	model: values.model,
+const host = await timed("openChatHost", () => openChatHost({
+	dir: values.store!,
+	cwd: values.cwd!,
+	model: values.model!,
 	chatId,
 	scripted: values.scripted === true,
 	...(tps === undefined ? {} : { fauxTokensPerSecond: tps }),
@@ -111,7 +115,7 @@ const host = await openChatHost({
 	...(values["session-id"] === undefined ? {} : { release: () => (releasable ? (setImmediate(shutdown), undefined) : "it is still starting; try again in a moment.") }),
 	// Tests and trials: also by environment, so PI WEB's isolated e2e daemon can ask for it without a new host argument.
 	...(values["scripted-providers"] === true || process.env.PI_DURABLE_SCRIPTED_PROVIDERS === "1" ? { scriptedProviders: true } : {}),
-});
+}));
 if (values["read-transcript"] === true) {
 	const messages = await storedMessages(host);
 	await host.close();
@@ -142,7 +146,7 @@ if (socketPath !== undefined) {
 	host.messenger.disconnected();
 }
 const session = new ChatSession(host, (event: UiEvent) => send({ event }), { chatId, telemetry: createRecorder() as Recorder, title: () => piWebChatTitle(values.store!, chatId) });
-await session.start();
+await timed("session.start", () => session.start());
 
 let closing: Promise<{ fullAccess?: true }> | undefined;
 /** `end` (optional on `close`): an explicit end of the Chat, which cancels its background jobs; restarts omit it. */
@@ -477,6 +481,7 @@ else {
 	}
 	await new Promise<void>((resolve, reject) => server.once("listening", resolve).once("error", reject));
 	chmodSync(socketPath, 0o600);
+	startMark("listening");
 	const bound = lstatSync(socketPath);
 	// Remove the socket on exit only while it is still this host's (a replacement host may have bound the path).
 	process.on("exit", () => {

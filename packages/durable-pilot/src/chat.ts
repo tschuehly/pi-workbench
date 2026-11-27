@@ -23,6 +23,7 @@ import { clearInheritedIdentity, storedAgent, sweepPiTmp, toolEnv, warningTool, 
 import { context, type Host, MODEL, openHost } from "./host.ts";
 import { toolGroupsExtension } from "./tool-groups.ts";
 import { type PackageEvent, PiPackages } from "./packages.ts";
+import { timed } from "./host-start.ts";
 import { builtinProviders, ENV_CREDENTIALS, type FastMode, fastMode, modelsJsonBaseUrl, refreshExpiredLogins, registeredProviders, subscriptionProviders, withBaseUrl, withStoredModels } from "./providers.ts";
 import { redact, wrapProvider } from "./redact.ts";
 import { fencedReader } from "./fenced-reader.ts";
@@ -267,16 +268,16 @@ export async function openChatHost(options: ChatHostOptions): Promise<ChatHost> 
 	const emitPackage = (event: PackageEvent) => (chat.onPackageEvent === undefined ? early.push(event) : chat.onPackageEvent(event));
 	const packages = options.packages === undefined || options.readOnly === true
 		? undefined
-		: await PiPackages.load({
+		: await timed("packages.load", () => PiPackages.load({
 				cwd: options.cwd,
 				chatId,
 				agentDir,
 				scratch: join(options.dir, "pi-packages"),
 				monitorFullAccess: (caller) => bash.monitorFullAccess(caller),
 				emit: emitPackage,
-			});
+			}));
 	const credentials = new PiAuthStore();
-	const host = await openHost(options.dir, {
+	const host = await timed("openHost", () => openHost(options.dir, {
 		...(options.readOnly === true ? { readOnly: true } : {}),
 		// The scripted model reasons, so thinking levels apply to it as to Claude.
 		faux: { tokensPerSecond: options.fauxTokensPerSecond ?? 200, models: [{ id: MODEL.modelId, reasoning: true }] },
@@ -299,7 +300,7 @@ export async function openChatHost(options: ChatHostOptions): Promise<ChatHost> 
 		// Package tools keep their own deferral (web_enable); tool groups also gate the package groups (monitor), as in
 		// legacy Chats. Their wraps apply to the package extension installed after them.
 		extensions: [...extensions, toolGroupsExtension([...extensions, ...(packages?.sources() ?? [])]), ...(packages === undefined ? [] : [packages.extension()])],
-	});
+	}));
 	opened = host;
 	// Package-registered providers last: a package's provider replaces the built-in of its ID, as in legacy Pi.
 	const diagnostic = (message: string) => emitPackage({ type: "session.diagnostic", message: redact(message) });
@@ -321,7 +322,7 @@ export async function openChatHost(options: ChatHostOptions): Promise<ChatHost> 
 	if (options.readOnly !== true) await applyModel(host);
 	// A cheap run a restart interrupted resumes on the stored model (rule: a restored run never keeps its override).
 	if (options.readOnly !== true) await dropOverride(host.root);
-	await packages?.start({
+	if (packages !== undefined) await timed("packages.start", () => packages.start({
 		// The active branch at each use: history navigation may select another.
 		get root() { return host.root; },
 		reader: host.harness,
@@ -336,7 +337,7 @@ export async function openChatHost(options: ChatHostOptions): Promise<ChatHost> 
 			const model = ref === undefined ? undefined : host.models.getModel(ref.provider, ref.modelId);
 			return model === undefined ? undefined : { ...model, compat: { ...model.compat, ...DYNAMIC_TOOLS } };
 		},
-	});
+	}));
 	const closeHost = host.close.bind(host);
 	return Object.assign(host, {
 		// Stop running scripts first: closing the sandbox is no outcome, the store reopens with the call interrupted.
