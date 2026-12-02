@@ -3,21 +3,21 @@
 // and enrolled PRs, published as one atomically replaced JSON brief. It never starts, steers, retries or approves work.
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { linkSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { offerRef, validatePlan, validateResult } from "../../extensions/atelier/loop-cards.mjs";
+import { SCHEMA, kindOf, offerRef, validatePlan, validateResult } from "../../extensions/atelier/loop-cards.mjs";
 
 const STALE_WORKER_MS = 2 * 3600_000;
 const GH_TIMEOUT_MS = 60_000; // SIGTERM on expiry; gh holds no lock of ours
 const MAX_CHANGES = 20;
 const STORE_FORMAT_VERSION = 1; // packages/workstream-store/src/adapters.js FORMAT_VERSION
 const ORDER = ["Hold", "Unknown", "Ready for judgment", "Waiting", "Routine", "Closed"];
-const VIEW_FIELDS = "headRefOid,state,isDraft,mergeStateStatus,reviewDecision,statusCheckRollup,autoMergeRequest";
-// Read-only query, with the head so both reads can be compared. Authors and timestamps only: no body field is requested.
-const THREADS_QUERY = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){
-headRefOid
+// One read-only query for every readiness field, so they all describe one moment. No check names, no bodies.
+const PR_QUERY = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){
+headRefOid state isDraft mergeStateStatus reviewDecision autoMergeRequest{enabledAt}
+commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100){pageInfo{hasNextPage} nodes{__typename ... on CheckRun{status conclusion detailsUrl} ... on StatusContext{state targetUrl}}}}}}}
 reviewThreads(first:100){pageInfo{hasNextPage} nodes{isResolved comments(last:20){nodes{createdAt author{__typename login}}}}}
 comments(last:50){nodes{createdAt author{__typename login}}}
 reviews(last:50){nodes{submittedAt author{__typename login}}}}}}`;
@@ -66,7 +66,13 @@ export function collect(opts) {
     const src = opts.fixture ? fixtureSources(opts.fixture) : liveSources();
     const note = (key, text, at = nowIso) => {
       const item = (state.items[key] ??= { changes: [] });
-      item.changes = [...item.changes, `${at} ${text}`].slice(-MAX_CHANGES);
+      const changes = [...item.changes, `${at} ${text}`];
+      // Past the cap the oldest lines go, but their count and earliest time stay visible.
+      for (const dropped of changes.splice(0, Math.max(0, changes.length - MAX_CHANGES))) {
+        const time = dropped.split(" ")[0];
+        item.omitted = { count: (item.omitted?.count ?? 0) + 1, since: item.omitted && item.omitted.since < time ? item.omitted.since : time };
+      }
+      item.changes = changes;
     };
     const coverage = {};
     const attempt = (source, read) => {
@@ -200,23 +206,33 @@ function readCards(entry, baseDir) {
   for (const kind of ["plan", "result"]) {
     const ref = entry[`${kind}_ref`];
     if (ref === undefined) continue;
-    try { cards[kind] = JSON.parse(readFileSync(path.resolve(baseDir, ref), "utf8")); } catch (cause) {
+    let card;
+    try { card = JSON.parse(readFileSync(path.resolve(baseDir, ref), "utf8")); } catch (cause) {
       cards[`${kind}Error`] = true;
       cards.errors.push(`${entry.item_id} ${kind}: ${fileCategory(cause)}`);
+      continue;
     }
+    if (isObject(card) && Object.hasOwn(card, "schema") && Object.hasOwn(card, "card")) {
+      // A loop-cards snapshot: {schema, kind, choices, card}, named <offerRef>.json. Its name must still be its offer.
+      const name = path.basename(ref, ".json");
+      const intact = card.schema === SCHEMA && card.kind === kind && kindOf(card.card) === kind
+        && (!/^[0-9a-f]{64}$/.test(name) || offerRef(card.card) === name);
+      if (!intact) { cards[`${kind}Mismatch`] = true; continue; }
+      card = card.card;
+    }
+    cards[kind] = card;
   }
   return cards;
 }
 
-/**
- * The loop-cards module's own validation. The approved-Plan ref is checked separately (it may be pinned by the
- * enrollment's plan_ref_sha), so the Result is validated with that one field set to the Plan's offerRef.
- */
+const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+
+/** loop-cards decides: the Result must approve exactly this Plan's offerRef and validate against it. */
 function checkCards(plan, result) {
   const planOk = plan !== undefined && validatePlan(plan).length === 0;
-  const resultOk = planOk && result !== null && typeof result === "object" && !Array.isArray(result)
-    && validateResult({ ...result, approved_plan_ref: offerRef(plan) }, plan).length === 0;
-  return { planOk, resultOk };
+  const refOk = planOk && isObject(result) && result.approved_plan_ref === offerRef(plan);
+  const resultOk = refOk && validateResult(result, plan).length === 0;
+  return { planOk, refOk, resultOk };
 }
 
 const evidenceText = (result) => {
@@ -227,9 +243,10 @@ const evidenceText = (result) => {
 };
 
 function observePr(src, entry) {
-  const view = src.prView(entry.repo, entry.number);
-  const graph = src.prThreads(entry.repo, entry.number);
-  if (!view?.headRefOid || !graph?.reviewThreads?.nodes) throw new SourceError("parse-error");
+  const graph = src.pr(entry.repo, entry.number);
+  if (!graph?.headRefOid || !graph?.reviewThreads?.nodes) throw new SourceError("parse-error");
+  const commit = graph.commits?.nodes?.[0]?.commit;
+  const contexts = commit?.statusCheckRollup?.contexts;
   const threads = graph.reviewThreads.nodes;
   const unresolved = threads.filter((thread) => !thread.isResolved).length;
   const complete = graph.reviewThreads.pageInfo?.hasNextPage === false;
@@ -245,21 +262,22 @@ function observePr(src, entry) {
   })).values()];
   return {
     url: `https://github.com/${entry.repo}/pull/${entry.number}`,
-    head: token(view.headRefOid), headsAgree: graph.headRefOid === view.headRefOid,
-    state: token(view.state), draft: view.isDraft === true,
-    merge: view.mergeStateStatus ? token(view.mergeStateStatus) : "", review: view.reviewDecision ? token(view.reviewDecision) : "",
-    autoMerge: view.autoMergeRequest === undefined ? null : Boolean(view.autoMergeRequest), // null: not read
-    checks: summarizeChecks(view.statusCheckRollup ?? []),
+    head: token(graph.headRefOid), headsAgree: commit?.oid === graph.headRefOid,
+    state: token(graph.state), draft: graph.isDraft === true,
+    merge: graph.mergeStateStatus ? token(graph.mergeStateStatus) : "", review: graph.reviewDecision ? token(graph.reviewDecision) : "",
+    autoMerge: graph.autoMergeRequest === undefined ? null : Boolean(graph.autoMergeRequest), // null: not read
+    checks: summarizeChecks(contexts?.nodes ?? []),
+    checksComplete: !commit?.statusCheckRollup || contexts?.pageInfo?.hasNextPage === false,
     unresolved, threadsComplete: complete, unresolvedText: `${unresolved}${complete ? "" : "+"}`, comments,
   };
 }
 
-/** Only a GitHub Actions run link, without query or fragment, is published; any other check is named only. */
+/** A check link is published only cut to exactly https://github.com/<owner>/<repo>/actions/runs/<digits>; otherwise none. */
 export function checkLink(url) {
   let parsed;
   try { parsed = new URL(url); } catch { return null; }
-  const ok = parsed.protocol === "https:" && parsed.host === "github.com" && /^\/[\w.-]+\/[\w.-]+\/actions\/runs\/\d+(\/[\w.-]+)*$/.test(parsed.pathname);
-  return ok ? `https://github.com${parsed.pathname}` : null;
+  const run = parsed.protocol === "https:" && parsed.host === "github.com" ? /^\/([\w.-]+)\/([\w.-]+)\/actions\/runs\/(\d+)(?:\/|$)/.exec(parsed.pathname) : null;
+  return run ? `https://github.com/${run[1]}/${run[2]}/actions/runs/${run[3]}` : null;
 }
 
 export function summarizeChecks(rollup) {
@@ -271,8 +289,8 @@ export function summarizeChecks(rollup) {
     else if (!verdict || ["PENDING", "EXPECTED"].includes(verdict)) checks.pending++;
     else {
       checks.failed++;
-      const name = check.name ?? check.context;
-      checks.failing.push({ name: /^[\w .:()/-]{1,80}$/.test(String(name ?? "")) ? name : "unnamed check", link: checkLink(check.detailsUrl ?? check.targetUrl) });
+      const link = checkLink(check.detailsUrl ?? check.targetUrl);
+      if (link && !checks.failing.includes(link)) checks.failing.push(link);
     }
   }
   return checks;
@@ -290,9 +308,10 @@ export function assessPr({ entry, obs, cards, gaps: sourceGaps = [] }) {
   const gaps = [...sourceGaps];
   if (!obs) gaps.push("GitHub not read: review threads and checks not checked");
   else {
-    if (!obs.headsAgree) gaps.push("PR head changed between reads");
+    if (!obs.headsAgree) gaps.push("checks were read for another commit than the PR head");
+    if (!obs.checksComplete) gaps.push("checks not fully read");
     if (obs.unresolved > 0) blockers.push(`${obs.unresolvedText} unresolved review thread(s)`);
-    if (obs.checks.failed) blockers.push(`${obs.checks.failed} failing check(s): ${obs.checks.failing.map((c) => c.name).join(", ")}`);
+    if (obs.checks.failed) blockers.push(`${obs.checks.failed} failing check(s)`);
     if (obs.draft) blockers.push("draft");
     if (obs.review === "CHANGES_REQUESTED") blockers.push("changes requested");
     if (MERGE_HOLD[obs.merge]) blockers.push(MERGE_HOLD[obs.merge]);
@@ -305,17 +324,18 @@ export function assessPr({ entry, obs, cards, gaps: sourceGaps = [] }) {
     if (obs.checks.pending) gaps.push(`${obs.checks.pending} check(s) pending`);
   }
   const { plan, result } = cards;
-  const { planOk, resultOk } = checkCards(plan, result);
+  const { planOk, refOk, resultOk } = checkCards(plan, result);
   if (cards.planError) gaps.push("Plan card unreadable");
+  else if (cards.planMismatch) gaps.push("Plan snapshot does not match its name or schema");
   else if (!plan) gaps.push("no Plan joined");
   else if (!planOk) gaps.push("Plan card invalid");
   if (cards.resultError) gaps.push("Result card unreadable");
+  else if (cards.resultMismatch) gaps.push("Result snapshot does not match its name or schema");
   else if (!result) gaps.push("no Result joined");
+  else if (planOk && !refOk) gaps.push("Result's approved Plan ref does not match the joined Plan");
   else if (planOk && !resultOk) gaps.push("Result card invalid against its Plan");
-  if ([plan, result].some((card) => card && typeof card === "object" && card.item_id !== entry.item_id)) gaps.push(`cards are not all for ${entry.item_id}`);
+  if ([plan, result].some((card) => isObject(card) && card.item_id !== entry.item_id)) gaps.push(`cards are not all for ${entry.item_id}`);
   if (resultOk) {
-    const strip = (ref) => String(ref).replace(/^sha256:/, "");
-    if (strip(result.approved_plan_ref) !== strip(entry.plan_ref_sha ?? offerRef(plan))) gaps.push("Result's approved Plan ref does not match the joined Plan");
     // Held as loop-cards' renderResult holds: a non-pass row, a clean-VM pass of another revision, a missing clean review.
     for (const row of result.verified) {
       if (row.status !== "pass") blockers.push(`evidence ${row.id}: ${row.status}`);
@@ -343,8 +363,8 @@ function prItem({ entry, key, obs, error, pr, cards }, state, coverage) {
     staleHead ? "evidence may be stale: the PR head is not the one the evidence was gathered on" : null,
   ].filter(Boolean).join(". ");
   return {
-    item_id: entry.item_id, what_changed: state.items[key]?.changes ?? [], assessment, why,
-    evidence_links: [`https://github.com/${entry.repo}/pull/${entry.number}`, ...(obs?.checks.failing.map((c) => c.link).filter(Boolean).slice(0, 5) ?? [])],
+    item_id: entry.item_id, what_changed: changesOf(state, key), assessment, why,
+    evidence_links: [`https://github.com/${entry.repo}/pull/${entry.number}`, ...(obs?.checks.failing.slice(0, 5) ?? [])],
     needs_thomas: assessment === "Ready for judgment",
     revision: head ? short(head) : null, evidence_may_be_stale: staleHead,
   };
@@ -364,7 +384,7 @@ function workerItems(state, workers, coverage) {
       : ["working", "waiting"].includes(w.state) ? ["Waiting", `reported ${w.state} ${hours} ago`]
       : ["Routine", `reported ${w.state} ${hours} ago`];
     return {
-      item_id: id, what_changed: state.items[workerKey(id)]?.changes ?? [], assessment, why,
+      item_id: id, what_changed: changesOf(state, workerKey(id)), assessment, why,
       evidence_links: w ? [pathToFileURL(w.file).href] : [], needs_thomas: w?.state === "needs-you",
     };
   });
@@ -387,10 +407,9 @@ function liveSources() {
   return {
     store: () => readStore(path.join(storeDir, "workstreams.json")),
     statusDir: path.join(homedir(), ".pi-workbench", "workers", "status"),
-    prView: (repo, number) => gh(["pr", "view", String(number), "--repo", repo, "--json", VIEW_FIELDS]),
-    prThreads: (repo, number) => {
+    pr: (repo, number) => {
       const [owner, name] = repo.split("/");
-      const pullRequest = gh(["api", "graphql", "-f", `query=${THREADS_QUERY}`, "-f", `owner=${owner}`, "-f", `name=${name}`, "-F", `number=${number}`])?.data?.repository?.pullRequest;
+      const pullRequest = gh(["api", "graphql", "-f", `query=${PR_QUERY}`, "-f", `owner=${owner}`, "-f", `name=${name}`, "-F", `number=${number}`])?.data?.repository?.pullRequest;
       if (!pullRequest) throw new SourceError("not-found");
       return pullRequest;
     },
@@ -407,8 +426,7 @@ function fixtureSources(dir) {
   return {
     store: () => readStore(path.join(dir, "workstreams.json")),
     statusDir: path.join(dir, "workers"),
-    prView: (repo, number) => gh(repo, number).view,
-    prThreads: (repo, number) => gh(repo, number).threads,
+    pr: (repo, number) => gh(repo, number).pr,
   };
 }
 
@@ -418,37 +436,27 @@ function readEnrollment(file) {
   return list.map((entry, index) => {
     const valid = entry && /^[\w.-]+\/[\w.-]+$/.test(entry.repo) && Number.isSafeInteger(entry.number) && entry.number > 0
       && typeof entry.item_id === "string" && entry.item_id !== "" && typeof entry.lane === "string" && entry.lane !== ""
-      && ["workstream_id", "plan_ref", "result_ref"].every((field) => entry[field] === undefined || (typeof entry[field] === "string" && entry[field] !== ""))
-      && (entry.plan_ref_sha === undefined || /^(sha256:)?[0-9a-f]{6,64}$/.test(entry.plan_ref_sha));
-    if (!valid) throw new Error(`enrollment entry ${index} needs {repo: "owner/name", number, item_id, lane[, workstream_id, plan_ref, result_ref, plan_ref_sha]}`);
+      && ["workstream_id", "plan_ref", "result_ref"].every((field) => entry[field] === undefined || (typeof entry[field] === "string" && entry[field] !== ""));
+    if (!valid) throw new Error(`enrollment entry ${index} needs {repo: "owner/name", number, item_id, lane[, workstream_id, plan_ref, result_ref]}`);
     return entry;
   });
 }
 
 /**
- * Take the pass lock: a complete `pid token` file linked into place (link fails if the lock exists). A lock is taken
- * over only when its pid is dead, by renaming it to a unique name and rechecking it is the lock judged dead; a live
- * owner is never evicted, however old. Returns this owner's token, or null when another pass holds the lock.
+ * Take the pass lock: a complete `pid token` file linked into place; the link fails while any lock exists, so a lock
+ * is never replaced, only created. A live owner is never evicted, however old its lock. Returns this owner's token, or
+ * null when another pass holds the lock (or is recovering it).
  */
-export function acquireLock(file, { beforeEvict } = {}) {
+export function acquireLock(file) {
   const token = randomBytes(16).toString("hex");
   const temporary = `${file}.${token}.tmp`;
   writeFileSync(temporary, `${process.pid} ${token}`, { mode: 0o600 });
   try {
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < 2; attempt++) {
       try { linkSync(temporary, file); return token; } catch (error) { if (error.code !== "EEXIST") throw error; }
       const seen = readLock(file);
-      if (seen === null) continue; // released meanwhile
-      if (alive(seen.pid)) return null;
-      beforeEvict?.();
-      const evicted = `${file}.${token}.evicted`;
-      try { renameSync(file, evicted); } catch (error) { if (error.code === "ENOENT") continue; throw error; }
-      const taken = readFileSync(evicted, "utf8");
-      if (taken === seen.raw) { unlinkSync(evicted); continue; }
-      // A newer owner took the lock in between: put its lock back and skip this pass.
-      try { linkSync(evicted, file); } catch {}
-      unlinkSync(evicted);
-      return null;
+      if (seen && alive(seen.pid)) return null;
+      if (!recoverDeadLock(file)) return null;
     }
     return null;
   } finally {
@@ -456,12 +464,30 @@ export function acquireLock(file, { beforeEvict } = {}) {
   }
 }
 
-/** Release only our own lock: rename it aside, and put it back if it turns out to be someone else's. */
+/**
+ * Remove a dead owner's lock under a separate exclusive recovery lock, held only for a recheck and an unlink. Safe for
+ * any number of contenders: while the dead lock exists nobody can create one (link fails), its owner cannot release
+ * it, and only the one recovery holder may remove it. Then every contender races on the link, which exactly one wins.
+ * shortcut: a recoverer that crashes inside this window leaves `<lock>.recovery`; passes then skip until it is deleted.
+ */
+function recoverDeadLock(file) {
+  const recovery = `${file}.recovery`;
+  let fd;
+  try { fd = openSync(recovery, "wx", 0o600); } catch (error) { if (error.code === "EEXIST") return false; throw error; }
+  try {
+    writeSync(fd, String(process.pid));
+    const seen = readLock(file);
+    if (seen && !alive(seen.pid)) unlinkSync(file);
+    return true;
+  } finally {
+    closeSync(fd);
+    unlinkSync(recovery);
+  }
+}
+
+/** Release only our own lock. While its owner lives, nobody else removes or replaces it, so read-then-unlink is safe. */
 export function releaseLock(file, token) {
-  const released = `${file}.${token}.released`;
-  try { renameSync(file, released); } catch { return; }
-  if (!readFileSync(released, "utf8").endsWith(` ${token}`)) { try { linkSync(released, file); } catch {} }
-  unlinkSync(released);
+  if (readLock(file)?.raw === `${process.pid} ${token}`) unlinkSync(file);
 }
 
 function readLock(file) {
@@ -492,6 +518,10 @@ const fileCategory = (error) => (error?.code === "ENOENT" ? "not-found" : error 
 const isoOrNull = (value) => (typeof value === "string" && /^\d{4}-\d\d-\d\dT[\d:.]+Z$/.test(value) ? value : null);
 const isoOrNow = (value) => isoOrNull(value) ?? undefined;
 const prKey = (entry) => `pr:${entry.lane}/${entry.item_id}`;
+const changesOf = (state, key) => {
+  const item = state.items[key];
+  return [...(item?.omitted ? [`${item.omitted.count} older change(s) not shown since ${item.omitted.since}`] : []), ...(item?.changes ?? [])];
+};
 const workerKey = (id) => `worker:${id}`;
 const short = (sha) => String(sha ?? "").slice(0, 7);
 const token = (value) => (/^[\w.:@\[\]-]{1,100}$/.test(String(value)) ? String(value) : "other");
