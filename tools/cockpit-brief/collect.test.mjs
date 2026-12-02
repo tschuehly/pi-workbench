@@ -383,7 +383,7 @@ test("round 2 / 3: three contenders for a dead lock: exactly one holds it", asyn
   const fs = (await import("node:fs")).default;
   const { syncBuiltinESMExports } = await import("node:module");
   /** A takes over a dead lock; at A's first call of one of `ops` on `target`, B races in just before it and C just after. */
-  const race = (ops, target) => {
+  const race = (ops, target, argument = 0) => {
     const dir = mkdtempSync(path.join(tmpdir(), "cockpit-brief-lock-"));
     roots.push(dir);
     const lock = path.join(dir, "collect.lock");
@@ -393,7 +393,7 @@ test("round 2 / 3: three contenders for a dead lock: exactly one holds it", asyn
     const original = Object.fromEntries(ops.map((op) => [op, fs[op]]));
     let armed = true;
     for (const op of ops) fs[op] = (...args) => {
-      if (!armed || args[0] !== at) return original[op](...args);
+      if (!armed || args[argument] !== at) return original[op](...args);
       armed = false;
       tokens.B = acquireLock(lock);
       const value = original[op](...args);
@@ -412,7 +412,7 @@ test("round 2 / 3: three contenders for a dead lock: exactly one holds it", asyn
     assert.deepEqual(readdirSync(dir), ["collect.lock"]);
   };
   race(["renameSync", "unlinkSync"], (lock) => lock); // while A removes the dead lock
-  race(["openSync"], (lock) => `${lock}.recovery`); // B finishes a whole recovery before A starts one
+  race(["linkSync"], (lock) => `${lock}.recovery`, 1); // B finishes a whole recovery before A starts one
 });
 
 test("review 5: SIGTERM mid-pass still releases the lock", async () => {
@@ -516,6 +516,55 @@ test("round 2 / 6: snapshot cards from loop-cards' snapshot() are accepted; a sn
   ok(w.run());
   assert.equal(w.item().assessment, "Unknown when checked");
   assert.match(w.item().why, /Plan snapshot does not match its name or schema/);
+});
+
+test("round 3 / 1: a snapshot counts only under its own offerRef name and with loop-cards' exact schema, kind and choices", () => {
+  const w = world();
+  const dir = path.join(w.root, "snapshots");
+  snapshot(plan, dir);
+  const good = path.join(dir, `${offerRef(plan)}.json`);
+  const resultFile = path.join(w.root, "result.json");
+  const enroll = (planRef) => writeFileSync(w.enroll, JSON.stringify([{ repo: "o/r", number: 1, item_id: "item-1", lane: "embabel", plan_ref: planRef, result_ref: resultFile }]));
+  // (a) a valid snapshot under another name
+  writeFileSync(path.join(w.root, "plan.json"), readFileSync(good));
+  enroll("plan.json");
+  ok(w.run());
+  assert.equal(w.item().assessment, "Unknown when checked", "renamed snapshot");
+  assert.match(w.item().why, /Plan snapshot does not match its name or schema/);
+  // (b) changed choice meanings under the original name
+  const changed = JSON.parse(readFileSync(good, "utf8"));
+  changed.choices[0].meaning = "Build this and merge it.";
+  mkdirSync(path.join(w.root, "copy"));
+  const copy = path.join(w.root, "copy", `${offerRef(plan)}.json`);
+  writeFileSync(copy, JSON.stringify(changed));
+  enroll(copy);
+  ok(w.run());
+  assert.equal(w.item().assessment, "Unknown when checked", "changed choices");
+  assert.match(w.item().why, /Plan snapshot does not match its name or schema/);
+});
+
+test("round 3 / 2: a malformed snapshot makes only its own item Unknown; the pass and the other items go on", () => {
+  const w = world({ gh: { "o/r#1": pr(), "o/r#2": pr() } });
+  const bad = path.join(w.root, `${"a".repeat(64)}.json`);
+  writeFileSync(bad, JSON.stringify({ schema: "loop-card/1", kind: "plan", choices: [], card: null }));
+  writeFileSync(w.enroll, JSON.stringify([
+    { repo: "o/r", number: 1, item_id: "item-1", lane: "embabel", plan_ref: "plan.json", result_ref: "result.json" },
+    { repo: "o/r", number: 2, item_id: "item-2", lane: "embabel", plan_ref: bad, result_ref: "result.json" },
+  ]));
+  ok(w.run());
+  assert.equal(w.item().assessment, "Ready for judgment when checked");
+  assert.equal(w.item("embabel", "item-2").assessment, "Unknown when checked");
+  assert.match(w.item("embabel", "item-2").why, /Plan snapshot does not match its name or schema/);
+});
+
+test("round 3 / 3: a recoverer killed while holding the recovery lock does not stall later passes", () => {
+  const w = world();
+  mkdirSync(w.state, { recursive: true });
+  writeFileSync(path.join(w.state, "collect.lock"), `${deadPid()} dead-owner`);
+  writeFileSync(path.join(w.state, "collect.lock.recovery"), `${deadPid()} dead-recoverer`);
+  ok(w.run());
+  assert.equal(w.item().assessment, "Ready for judgment when checked");
+  assert.deepEqual(readdirSync(w.state).filter((name) => name.startsWith("collect.lock")), []);
 });
 
 test("enrollment is validated at the boundary", () => {

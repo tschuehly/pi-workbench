@@ -3,15 +3,18 @@
 // and enrolled PRs, published as one atomically replaced JSON brief. It never starts, steers, retries or approves work.
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { closeSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { linkSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { SCHEMA, kindOf, offerRef, validatePlan, validateResult } from "../../extensions/atelier/loop-cards.mjs";
+import { isDeepStrictEqual } from "node:util";
+import { CHOICES, SCHEMA, kindOf, offerRef, validatePlan, validateResult } from "../../extensions/atelier/loop-cards.mjs";
 
 const STALE_WORKER_MS = 2 * 3600_000;
 const GH_TIMEOUT_MS = 60_000; // SIGTERM on expiry; gh holds no lock of ours
 const MAX_CHANGES = 20;
+// shortcut: recovery locks nest at most this deep; a pass skips only if recoverers were killed at every level.
+const MAX_RECOVERY_DEPTH = 3;
 const STORE_FORMAT_VERSION = 1; // packages/workstream-store/src/adapters.js FORMAT_VERSION
 const ORDER = ["Hold", "Unknown", "Ready for judgment", "Waiting", "Routine", "Closed"];
 // One read-only query for every readiness field, so they all describe one moment. No check names, no bodies.
@@ -212,13 +215,9 @@ function readCards(entry, baseDir) {
       cards.errors.push(`${entry.item_id} ${kind}: ${fileCategory(cause)}`);
       continue;
     }
-    if (isObject(card) && Object.hasOwn(card, "schema") && Object.hasOwn(card, "card")) {
-      // A loop-cards snapshot: {schema, kind, choices, card}, named <offerRef>.json. Its name must still be its offer.
-      const name = path.basename(ref, ".json");
-      const intact = card.schema === SCHEMA && card.kind === kind && kindOf(card.card) === kind
-        && (!/^[0-9a-f]{64}$/.test(name) || offerRef(card.card) === name);
-      if (!intact) { cards[`${kind}Mismatch`] = true; continue; }
-      card = card.card;
+    if (isObject(card) && Object.hasOwn(card, "schema")) {
+      card = unwrapSnapshot(card, kind, ref);
+      if (card === null) { cards[`${kind}Mismatch`] = true; continue; }
     }
     cards[kind] = card;
   }
@@ -227,12 +226,32 @@ function readCards(entry, baseDir) {
 
 const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 
+/**
+ * A loop-cards snapshot `{schema, kind, choices, card}` counts only as exactly what loop-cards' snapshot() writes: the
+ * file is named `<offerRef>.json` of its card, and schema, kind and choices are the module's own. Otherwise null.
+ */
+function unwrapSnapshot(envelope, kind, ref) {
+  try {
+    const { schema, kind: declared, choices, card } = envelope;
+    const intact = Object.keys(envelope).sort().join(",") === "card,choices,kind,schema" && isObject(card)
+      && schema === SCHEMA && declared === kind && kindOf(card) === kind && isDeepStrictEqual(choices, CHOICES[kind])
+      && path.basename(ref) === `${offerRef(card)}.json`;
+    return intact ? card : null;
+  } catch {
+    return null; // a malformed envelope only makes this item Unknown
+  }
+}
+
 /** loop-cards decides: the Result must approve exactly this Plan's offerRef and validate against it. */
 function checkCards(plan, result) {
-  const planOk = plan !== undefined && validatePlan(plan).length === 0;
-  const refOk = planOk && isObject(result) && result.approved_plan_ref === offerRef(plan);
-  const resultOk = refOk && validateResult(result, plan).length === 0;
-  return { planOk, refOk, resultOk };
+  try {
+    const planOk = isObject(plan) && validatePlan(plan).length === 0;
+    const refOk = planOk && isObject(result) && result.approved_plan_ref === offerRef(plan);
+    const resultOk = refOk && validateResult(result, plan).length === 0;
+    return { planOk, refOk, resultOk };
+  } catch {
+    return { planOk: false, refOk: false, resultOk: false }; // a card loop-cards cannot check is never Ready
+  }
 }
 
 const evidenceText = (result) => {
@@ -447,7 +466,7 @@ function readEnrollment(file) {
  * is never replaced, only created. A live owner is never evicted, however old its lock. Returns this owner's token, or
  * null when another pass holds the lock (or is recovering it).
  */
-export function acquireLock(file) {
+export function acquireLock(file, depth = 0) {
   const token = randomBytes(16).toString("hex");
   const temporary = `${file}.${token}.tmp`;
   writeFileSync(temporary, `${process.pid} ${token}`, { mode: 0o600 });
@@ -456,7 +475,7 @@ export function acquireLock(file) {
       try { linkSync(temporary, file); return token; } catch (error) { if (error.code !== "EEXIST") throw error; }
       const seen = readLock(file);
       if (seen && alive(seen.pid)) return null;
-      if (!recoverDeadLock(file)) return null;
+      if (depth >= MAX_RECOVERY_DEPTH || !recoverDeadLock(file, depth)) return null;
     }
     return null;
   } finally {
@@ -465,23 +484,21 @@ export function acquireLock(file) {
 }
 
 /**
- * Remove a dead owner's lock under a separate exclusive recovery lock, held only for a recheck and an unlink. Safe for
- * any number of contenders: while the dead lock exists nobody can create one (link fails), its owner cannot release
- * it, and only the one recovery holder may remove it. Then every contender races on the link, which exactly one wins.
- * shortcut: a recoverer that crashes inside this window leaves `<lock>.recovery`; passes then skip until it is deleted.
+ * Remove a dead owner's lock while holding `<lock>.recovery`, itself a lock of the same kind, held only for a recheck
+ * and an unlink. Safe for any number of contenders: while the dead lock exists nobody can create one (link fails), its
+ * owner cannot release it, and only the one recovery holder may remove it; then every contender races on the link,
+ * which exactly one wins. A recovery lock left by a killed recoverer is recovered the same way, one level up.
  */
-function recoverDeadLock(file) {
+function recoverDeadLock(file, depth) {
   const recovery = `${file}.recovery`;
-  let fd;
-  try { fd = openSync(recovery, "wx", 0o600); } catch (error) { if (error.code === "EEXIST") return false; throw error; }
+  const token = acquireLock(recovery, depth + 1);
+  if (!token) return false;
   try {
-    writeSync(fd, String(process.pid));
     const seen = readLock(file);
     if (seen && !alive(seen.pid)) unlinkSync(file);
     return true;
   } finally {
-    closeSync(fd);
-    unlinkSync(recovery);
+    releaseLock(recovery, token);
   }
 }
 
