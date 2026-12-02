@@ -84,13 +84,15 @@ export function checkArtifacts(result, baseDir) {
 }
 
 /** Keep each local artifact's hashed bytes as `<dir>/<sha256><ext>`, so an approved offer keeps its proof when the
- *  original file is replaced. Throws when a file no longer has its hashed bytes. */
+ *  original file is replaced. Returns `{ref, file, href}` per artifact, `href` being the link to the copy (pass it to
+ *  renderResult). Throws when a file no longer has its hashed bytes. */
 export function snapshotArtifacts(result, baseDir, dir) {
   return localArtifacts(result, baseDir).map(({ ref, hash, file }) => {
     const bytes = readFileSync(file);
     if (sha256(bytes) !== hash) throw new Error(`artifact ${ref} changed: its bytes no longer match the sha256 in the ref`);
     const ext = path.extname(file);
-    return publish(path.join(dir, `${hash}${/^\.[A-Za-z0-9]{1,16}$/.test(ext) ? ext : ""}`), bytes);
+    const copy = publish(path.join(dir, `${hash}${/^\.[A-Za-z0-9]{1,16}$/.test(ext) ? ext : ""}`), bytes);
+    return { ref, file: copy, href: `${encodeURI(copy.split(path.sep).join("/"))}#sha256=${hash}` };
   });
 }
 
@@ -211,9 +213,13 @@ function publish(file, bytes) {
 
 /** The Atelier `ask` for a card: `key` and `material` are the card's own Key address (prefix the Key it sits in), so
  *  Atelier binds the answer to the card's `atl-ver`; the options are exactly the card's choices. */
-export function askFor(card, parentKey = "") {
+export function askFor(card, parentKey = "", plan) {
   const kind = kindOf(card), key = `${parentKey ? `${parentKey}/` : ""}${kind}-${card.item_id}`;
-  const question = kind === "plan" ? "Approve this plan and the evidence it promises?" : "Is this result ready, judged on the evidence shown?";
+  if (kind === "result" && !plan) throw new Error("asking for a result needs the approved plan, which names its subject");
+  valid(kind === "plan" ? validatePlan(card) : validateResult(card, plan));
+  // The question names its subject, so it stands alone wherever Thomas reads it.
+  const p = kind === "plan" ? card : plan, subject = `${p.lane} ${p.item_id}: ${p.outcome}`;
+  const question = kind === "plan" ? `Approve the plan for ${subject}?` : `Your judgment on the result for ${subject}?`;
   return { id: key, key, material: key, question, options: CHOICES[kind].map((c) => ({ label: c.label, consequence: c.meaning })) };
 }
 
@@ -245,8 +251,9 @@ export function renderPlan(plan) {
   ].filter(Boolean).join("\n");
 }
 
-/** Static keyed HTML for a valid Result card, rows in Plan order; throws on an invalid one or a stale plan ref. */
-export function renderResult(result, plan) {
+/** Static keyed HTML for a valid Result card, rows in Plan order; throws on an invalid one or a stale plan ref.
+ *  `hrefs` maps an artifact ref to the link it renders as (the kept copy from snapshotArtifacts). */
+export function renderResult(result, plan, hrefs = new Map()) {
   valid(validateResult(result, plan));
   const p = normalize(plan), rows = new Map(result.verified.map((r) => [r.id, r]));
   // A clean-VM run of another revision proves nothing about this candidate: it does not count as a pass.
@@ -275,7 +282,7 @@ export function renderResult(result, plan) {
     `<table atl-key="verified"><caption>Promised evidence, in plan order</caption><thead><tr><th>Promised</th><th>You asked to see</th><th>Status</th><th>Observed</th><th>Proof</th></tr></thead><tbody>`,
     ...p.evidence.map((ev) => {
       const r = rows.get(ev.id);
-      const proof = [producer(r.produced_by), ...r.artifact_refs.map((ref) => `<a href="${esc(ref)}">${esc(ref)}</a>`)].filter(Boolean).join("<br>") || "none";
+      const proof = [producer(r.produced_by), ...r.artifact_refs.map((ref) => `<a href="${esc(hrefs.get(ref) ?? ref)}">${esc(ref)}</a>`)].filter(Boolean).join("<br>") || "none";
       const status = `<strong>${r.status.toUpperCase()}</strong>${r.status === "pass" && elsewhere(r) ? " (not counted: ran on a different revision)" : ""}`;
       return `<tr atl-key="${ev.id}" data-status="${r.status}"><td>${esc(ev.id)} · ${esc(ev.expected)}</td><td>${esc(ev.what_thomas_sees)}</td><td>${status}</td><td>${esc(r.observed)}</td><td>${proof}</td></tr>`;
     }),

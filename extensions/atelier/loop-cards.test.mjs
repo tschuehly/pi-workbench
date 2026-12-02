@@ -299,11 +299,38 @@ test("review 3: askFor binds the Decision to the card's own Key and offers exact
   assert.equal(ask.material, ask.key);
   assert.match(renderPlan(plan), new RegExp(`atl-key="${ask.key}" atl-ver="${offerRef(plan)}"`));
   assert.deepEqual(ask.options, CHOICES.plan.map((c) => ({ label: c.label, consequence: c.meaning })));
-  const nested = loopCards.askFor(result(), "worker-luna");
+  const nested = loopCards.askFor(result(), "worker-luna", plan);
   assert.equal(nested.key, "worker-luna/result-luna-owner-lookup");
   assert.equal(nested.material, nested.key);
   assert.deepEqual(nested.options.map((o) => o.label), CHOICES.result.map((c) => c.label));
   assert.ok(nested.id && nested.question, "id and question are set");
+});
+
+test("re-review 1: with --snapshot-dir the card links its proof to the kept copy, which keeps the v1 bytes", () => {
+  const dir = scratch(), planFile = path.join(dir, "plan.json"), resultFile = path.join(dir, "result.json"), snap = path.join(dir, "snap");
+  const cli = path.join(here, "loop-cards-cli.mjs"), shot = path.join(dir, "shot.png");
+  writeFileSync(shot, "v1");
+  const r = allPass(); r.verified[0].artifact_refs = [artifactRef(shot, "shot.png")];
+  writeFileSync(planFile, JSON.stringify(plan)); writeFileSync(resultFile, JSON.stringify(r));
+  const out = execFileSync(process.execPath, [cli, "render", "result", resultFile, "--plan", planFile, "--snapshot-dir", snap], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  const hrefs = [...out.matchAll(/href="([^"]+)"/g)].map((m) => m[1].replace(/&#(\d+);/g, (_, c) => String.fromCharCode(c)));
+  assert.ok(!hrefs.some((h) => h.startsWith("shot.png")), `no link targets the replaceable original: ${hrefs}`);
+  const href = hrefs.find((h) => h.endsWith(r.verified[0].artifact_refs[0].split("#")[1]));
+  assert.ok(href, `a link carries the proof's sha256: ${hrefs}`);
+  const target = path.resolve(dir, decodeURI(href.replace(/#.*$/, "")));
+  assert.equal(path.dirname(target), snap, "the link targets the kept copy");
+  writeFileSync(shot, "v2"); // the original is replaced after approval
+  assert.equal(readFileSync(target, "utf8"), "v1", "the link still opens the approved bytes");
+});
+
+test("re-review 2: each Decision names its card's subject, so two plans never ask the same question", () => {
+  const other = { ...clone(plan), item_id: "photoquest-131", lane: "PhotoQuest", outcome: "bring the fixes up to date" };
+  const a = loopCards.askFor(plan), b = loopCards.askFor(other);
+  assert.notEqual(a.question, b.question);
+  assert.match(a.question, /^Approve the plan for Embabel luna-owner-lookup: Luna finds Mike Davis's nine contacts\?$/);
+  assert.match(b.question, /^Approve the plan for PhotoQuest photoquest-131: bring the fixes up to date\?$/);
+  assert.equal(loopCards.askFor(result(), "", plan).question, "Your judgment on the result for Embabel luna-owner-lookup: Luna finds Mike Davis's nine contacts?");
+  assert.throws(() => loopCards.askFor(result()), /needs the approved plan/);
 });
 
 test("review 4: a missing row also needs produced_by", () => {
