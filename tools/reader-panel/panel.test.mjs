@@ -216,21 +216,16 @@ test("fix 2: each read must match its slot's persona and model (or a listed fall
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("fix 3: prepare refuses a used directory unless forced, force clears only its own files, and reads from another run are refused", async () => {
+test("fix 3: reads from another run are refused by runId", async () => {
   const dir = tmp();
   try {
     const old = await finishRun(dir);
-    answer(old, "thomas--sol");
-    writeFileSync(path.join(dir, "run", "notes.txt"), "mine");
-    await assert.rejects(prepare(path.join(dir, "page.html"), path.join(dir, "run"), { shots: false }), /not empty/);
-    const fresh = await prepare(path.join(dir, "page.html"), path.join(dir, "run"), { shots: false, force: true });
+    const fresh = await prepare(path.join(dir, "page.html"), path.join(dir, "run2"), { shots: false });
     assert.notEqual(fresh.runId, old.runId);
-    assert.equal(readFileSync(path.join(dir, "run", "notes.txt"), "utf8"), "mine", "a file prepare did not write stays");
-    assert.equal(existsSync(path.join(dir, "run", "reads", "thomas--sol.json")), false, "old reads are gone");
     assert.match(readFileSync(fresh.reads[0].prompt, "utf8"), new RegExp(`"runId": "${fresh.runId}"`));
     answer(fresh, "thomas--sol", { runId: old.runId });
     answer(fresh, "thomas--opus");
-    const res = aggregateDir(path.join(dir, "run"));
+    const res = aggregateDir(path.join(dir, "run2"));
     assert.deepEqual(res.valid.map((v) => v.id), ["thomas--opus"]);
     assert.match(res.rejected.find((r) => r.id === "thomas--sol").errors.join(), /stale: from another run/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -254,51 +249,61 @@ test("aggregate: the report escapes reader text and names who flagged", () => {
 
 // --- fix round 2 ---
 
-test("r2 fix 1: --force deletes only listed files and keeps the owner's files, even inside prompts/ and reads/", async () => {
+// --- fix round 3 (A27): no --force; prepare only creates a new folder ---
+
+const snapshot = (p) => { const out = {}; const walk = (d) => { for (const e of readdirSync(d, { withFileTypes: true })) { const q = path.join(d, e.name); if (e.isDirectory()) walk(q); else out[path.relative(p, q)] = readFileSync(q, "utf8"); } }; walk(p); return out; };
+
+test("r3: an existing folder, empty or with files, is refused and left byte for byte untouched", async () => {
   const dir = tmp();
   try {
-    const old = await finishRun(dir);
+    const page = path.join(dir, "page.html");
+    writeFileSync(page, PAGE);
+    mkdirSync(path.join(dir, "empty"));
+    await assert.rejects(prepare(page, path.join(dir, "empty"), { shots: false }), /already exists; .*Pick a new --out/);
+    assert.deepEqual(readdirSync(path.join(dir, "empty")), []);
+    const old = await prepare(page, path.join(dir, "run"), { shots: false });
     answer(old, "thomas--sol");
-    const run = path.join(dir, "run");
-    writeFileSync(path.join(run, "prompts", "notes.md"), "mine");
-    writeFileSync(path.join(run, "reads", "extra.json"), "mine");
-    const owned = JSON.parse(readFileSync(path.join(run, ".panel-owned.json"), "utf8")).files;
-    assert.ok(owned.includes("page.txt") && owned.includes(path.join("reads", "thomas--sol.json")) && !owned.includes("prompts"), "exact files, no folders");
-    await prepare(path.join(dir, "page.html"), run, { shots: false, force: true });
-    assert.equal(readFileSync(path.join(run, "prompts", "notes.md"), "utf8"), "mine");
-    assert.equal(readFileSync(path.join(run, "reads", "extra.json"), "utf8"), "mine");
-    assert.equal(existsSync(path.join(run, "reads", "thomas--sol.json")), false, "the listed old read is gone");
+    mkdirSync(path.join(dir, "run", "prompts", "mine"));
+    writeFileSync(path.join(dir, "run", "prompts", "mine", "notes.md"), "mine");
+    const before = snapshot(path.join(dir, "run"));
+    await assert.rejects(prepare(page, path.join(dir, "run"), { shots: false }), /already exists/);
+    await assert.rejects(prepare(page, path.join(dir, "run"), { shots: false, force: true }), /already exists/, "a force option no longer exists");
+    assert.deepEqual(snapshot(path.join(dir, "run")), before);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("r2 fix 1: prepare never writes or deletes through a symlink", async () => {
+test("r3: a symlink as --out is refused, whether it points to a folder or nowhere, and nothing is written through it", async () => {
   const dir = tmp();
   try {
     const page = path.join(dir, "page.html");
     writeFileSync(page, PAGE);
     mkdirSync(path.join(dir, "target"));
+    writeFileSync(path.join(dir, "target", "keep.txt"), "keep");
     symlinkSync(path.join(dir, "target"), path.join(dir, "link"));
-    await assert.rejects(prepare(page, path.join(dir, "link"), { shots: false }), /is a symlink/);
-    assert.deepEqual(readdirSync(path.join(dir, "target")), [], "nothing written through the link");
-    await prepare(page, path.join(dir, "run"), { shots: false });
-    writeFileSync(path.join(dir, "outside.txt"), "keep");
-    rmSync(path.join(dir, "run", "page.txt"));
-    symlinkSync(path.join(dir, "outside.txt"), path.join(dir, "run", "page.txt"));
-    await assert.rejects(prepare(page, path.join(dir, "run"), { shots: false, force: true }), /is a symlink; --force refuses/);
-    assert.equal(readFileSync(path.join(dir, "outside.txt"), "utf8"), "keep");
-    assert.ok(existsSync(path.join(dir, "run", "blocks.json")), "a refused --force deletes nothing");
+    symlinkSync(path.join(dir, "nowhere"), path.join(dir, "dangling"));
+    await assert.rejects(prepare(page, path.join(dir, "link"), { shots: false }), /already exists/);
+    await assert.rejects(prepare(page, path.join(dir, "dangling"), { shots: false }), /already exists/);
+    assert.deepEqual(snapshot(path.join(dir, "target")), { "keep.txt": "keep" });
+    assert.equal(existsSync(path.join(dir, "nowhere")), false);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("r2 fix 1: --force refuses a directory without the owned-files list", async () => {
-  const dir = tmp();
+test("r3: a relative --out such as ./run works, creating missing parents", async () => {
+  const dir = tmp(), cwd = process.cwd();
   try {
-    const m = await finishRun(dir);
-    const run = path.join(dir, "run");
-    rmSync(path.join(run, ".panel-owned.json"));
-    await assert.rejects(prepare(path.join(dir, "page.html"), run, { shots: false, force: true }), /no \.panel-owned\.json/);
-    assert.ok(existsSync(m.reads[0].prompt), "nothing deleted");
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+    writeFileSync(path.join(dir, "page.html"), PAGE);
+    process.chdir(dir);
+    const m = await prepare("page.html", "./run", { shots: false });
+    assert.equal(m.reads.length, 12);
+    assert.ok(existsSync(path.join(dir, "run", "prompts", "thomas--sol.md")));
+    await prepare("page.html", "./a/b/run", { shots: false });
+    assert.ok(existsSync(path.join(dir, "a", "b", "run", "manifest.json")));
+  } finally { process.chdir(cwd); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("r3: panel.mjs has no code path that deletes files", () => {
+  const src = readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "panel.mjs"), "utf8");
+  assert.doesNotMatch(src, /\b(rmSync|rmdirSync|unlinkSync|rm|unlink|rmdir)\b\s*\(|panel-owned|--force/);
 });
 
 test("r2 fix 2: a legacy run (no runId) keeps its reads but marks them unverified and the panel incomplete", async () => {

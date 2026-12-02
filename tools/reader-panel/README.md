@@ -34,8 +34,8 @@ rewrite keeps the meaning, so the report calls each one suggested wording to che
    It writes `page.txt` (visible text, one `[atl-key]` section per Key), `blocks.json`, phone and desktop
    screenshots (first screen and whole page, via `agent-browser`; skipped with a warning when no browser runs, or
    with `--no-screenshots`), `prompts/<persona>--<slot>.md` for the 12 reads, and `manifest.json` with a new
-   `runId` that each reader copies into its answer. It refuses a non-empty `<run-dir>`; `--force` first removes only
-   what `prepare` writes there, including `reads/`, so old answers never mix with a new run.
+   `runId` that each reader copies into its answer. `<run-dir>` must not exist yet: `prepare` creates it and refuses an existing
+   folder (empty or not) or symlink, so old answers never mix with a new run. Pick a new, e.g. dated, folder per run.
 2. Launch the 12 reads as background Subagents, one per `manifest.json` `reads[]` entry, all in one tool batch:
    `subagent` with `profile: "plain"`, `cognitiveRole: "routine"`, `modelOverride: <read.model>`,
    `effort: "medium"`, `background: true`, and the task
@@ -81,6 +81,5 @@ Chat message that links the Page.
 Known limits: text comes from a tag scan of the HTML source, not a rendered DOM, so text a script renders later is
 missing and CSS-hidden text counts as visible. The number check only warns: spelling out a number ("two" for "2")
 gets a warning beside the rewrite, not a rejection, and a changed fact without a number gets no warning at all.
-`prepare --force` deletes only the files listed in the run's `.panel-owned.json`, refuses symlinks, and refuses a run
-directory without that list. A run whose manifest has no `runId` (older runs) is reported as a legacy run with
+`prepare` never deletes files; to rerun, prepare into a new folder. A run whose manifest has no `runId` (older runs) is reported as a legacy run with
 unverified freshness and marked incomplete.

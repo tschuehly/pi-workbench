@@ -5,7 +5,7 @@
 // The lead launches the reads in between (README.md, "Run the panel").
 import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { modelFamily } from "../../packages/pi-execution-adapter/src/model-family.js";
@@ -115,39 +115,16 @@ export function readerPrompt({ personaId, model, text, shots, output, decisions,
   return SCHEMA_TEXT.replace(/\{\{(\w+)\}\}/g, (m, k) => vals[k] ?? m);
 }
 
-// What prepare writes into its output directory; --force removes only these (and reads/).
-// `.panel-owned.json` lists, relative to the run directory, every file prepare wrote plus the outputs it declared
-// (the 12 reads and the reports). --force deletes only listed files, never through a symlink.
-const OWNED_LIST = ".panel-owned.json";
-const lstat = (p) => { try { return lstatSync(p); } catch (e) { if (e.code === "ENOENT") return null; throw e; } };
-
-function clearOwned(out) {
-  const listFile = path.join(out, OWNED_LIST);
-  if (!lstat(listFile)?.isFile()) throw new Error(`${out} has no ${OWNED_LIST} (an older run or not a panel run); --force refuses. Use another --out`);
-  const files = JSON.parse(readFileSync(listFile, "utf8")).files;
-  if (!Array.isArray(files)) throw new Error(`${listFile} has no files list; --force refuses`);
-  // Check every path before deleting any: inside the run directory, no symlink on the way.
-  for (const rel of files) {
-    if (typeof rel !== "string" || path.isAbsolute(rel) || rel.split(/[\\/]/).includes("..")) throw new Error(`${listFile} lists ${JSON.stringify(rel)}, outside the run; --force refuses`);
-    for (let p = path.join(out, rel); p !== out; p = path.dirname(p)) if (lstat(p)?.isSymbolicLink()) throw new Error(`${p} is a symlink; --force refuses`);
-  }
-  for (const rel of files) { const p = path.join(out, rel); if (lstat(p)?.isFile()) unlinkSync(p); }
-  for (const d of ["prompts", "reads"]) { const p = path.join(out, d); if (lstat(p)?.isDirectory() && !readdirSync(p).length) rmdirSync(p); }
-  unlinkSync(listFile);
-}
-
-export async function prepare(target, out, { shots = true, force = false } = {}) {
-  const st = lstat(out);
-  if (st?.isSymbolicLink()) throw new Error(`${out} is a symlink; prepare refuses to write through it`);
-  if (st && readdirSync(out).length) {
-    if (!force) throw new Error(`${out} is not empty; its old reads would mix with the new run. Use another --out, or --force to clear what prepare wrote there`);
-    clearOwned(out);
-  }
-  for (const d of ["prompts", "reads"]) if (lstat(path.join(out, d))?.isSymbolicLink()) throw new Error(`${path.join(out, d)} is a symlink; prepare refuses to write through it`);
+// prepare writes only into a folder it creates itself, and never deletes anything (decision A27): an existing
+// folder, empty or not, or a symlink is refused, so old reads cannot mix with a new run and no file is lost.
+export async function prepare(target, out, { shots = true } = {}) {
   const isUrl = /^https?:/i.test(target);
   const html = isUrl ? await (await fetch(target)).text() : readFileSync(target, "utf8");
-  mkdirSync(path.join(out, "prompts"), { recursive: true });
-  mkdirSync(path.join(out, "reads"), { recursive: true });
+  mkdirSync(path.dirname(path.resolve(out)), { recursive: true });
+  try { mkdirSync(out); } // atomic: fails when anything (folder, file, symlink) already has this name
+  catch (e) { if (e.code === "EEXIST") throw new Error(`${out} already exists; prepare writes only into a new folder. Pick a new --out, e.g. a dated one such as reader-panel/${new Date().toISOString().slice(0, 16).replace(/:/g, "")}`); throw e; }
+  mkdirSync(path.join(out, "prompts"));
+  mkdirSync(path.join(out, "reads"));
   const blocks = extractBlocks(html), text = pageText(blocks);
   writeFileSync(path.join(out, "blocks.json"), JSON.stringify(blocks, null, 1));
   writeFileSync(path.join(out, "page.txt"), text);
@@ -165,9 +142,6 @@ export async function prepare(target, out, { shots = true, force = false } = {})
   }
   const manifest = { runId, page: target, pageSha256: createHash("sha256").update(html).digest("hex"), createdAt: new Date().toISOString(), text: path.join(out, "page.txt"), blocks: path.join(out, "blocks.json"), screenshots: shotList, ...(shotError && { screenshotError: shotError }), reads };
   writeFileSync(path.join(out, "manifest.json"), JSON.stringify(manifest, null, 1));
-  const owned = ["blocks.json", "page.txt", "manifest.json", "report.json", "report.md", "report.html",
-    ...shotList.map((s) => path.relative(out, s.path)), ...reads.flatMap((r) => [path.relative(out, r.prompt), path.relative(out, r.output)])];
-  writeFileSync(path.join(out, OWNED_LIST), JSON.stringify({ files: owned }, null, 1));
   return manifest;
 }
 
@@ -364,14 +338,14 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const opt = (n) => { const i = rest.indexOf(n); return i >= 0 ? rest[i + 1] : undefined; };
   try {
     if (cmd === "prepare" && target && opt("--out")) {
-      const m = await prepare(target, opt("--out"), { shots: !rest.includes("--no-screenshots"), force: rest.includes("--force") });
+      const m = await prepare(target, opt("--out"), { shots: !rest.includes("--no-screenshots") });
       console.log(`${m.reads.length} prompts, ${m.screenshots.length} screenshots, run ${m.runId}: ${path.join(opt("--out"), "manifest.json")}`);
     } else if (cmd === "aggregate" && target) {
       const r = aggregateDir(target, { min: Number(opt("--min") ?? 2) });
       const list = (l) => l.map((f) => `${f.key} ×${f.count}`).join(", ") || "none";
       console.log(`${r.flagged.length} flagged (${list(r.flagged)}); ${r.optional.length} optional (${list(r.optional)}); ${r.valid.length}/${r.reads} reads valid; ${coverage(r)}; report: ${path.join(target, "report.md")}`);
     } else {
-      console.error("usage: panel.mjs prepare <page.html|url> --out DIR [--no-screenshots] [--force] | panel.mjs aggregate DIR [--min 2]");
+      console.error("usage: panel.mjs prepare <page.html|url> --out DIR [--no-screenshots] | panel.mjs aggregate DIR [--min 2]");
       process.exit(2);
     }
   } catch (e) { console.error(`reader-panel: ${e.message}`); process.exit(1); }
