@@ -352,7 +352,7 @@ test("re-review 1/3: the card's proof link, opened over HTTP from the Page, serv
   const bare = render("--snapshot-dir", snap);
   assert.equal(bare.status, 1, "a kept-copy link needs to know the Page's folder");
   assert.equal(bare.stdout, "");
-  assert.match(bare.stderr, /--page-dir/);
+  assert.match(bare.stderr, /a result with --snapshot-dir needs --page-dir/);
   const outside = render("--snapshot-dir", path.join(work, "snap"), "--page-dir", pageDir);
   assert.equal(outside.status, 1, "a kept copy outside the Page's folder cannot be served");
   assert.match(outside.stderr, /not inside --page-dir/);
