@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Example only, NOT installed. Runs one read-only collector pass at login and every 5 minutes while the Mac is awake.
+     Installing it is a separate owner decision: copy to ~/Library/LaunchAgents/, adjust the paths, then `launchctl bootstrap gui/$(id -u) <file>`. -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.tschuehly.cockpit-brief</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/etc/profiles/per-user/tschuehly/bin/node</string>
+    <string>/Users/tschuehly/IdeaProjects/pi-workbench.durable-installed/tools/cockpit-brief/collect.mjs</string>
+    <string>--out</string>
+    <string>/Users/tschuehly/.pi-workbench/scratch/CHANGE-ME/cockpit/brief.json</string>
+    <string>--state</string>
+    <string>/Users/tschuehly/.pi-workbench/cockpit-brief/state</string>
+    <string>--enroll</string>
+    <string>/Users/tschuehly/.pi-workbench/cockpit-brief/enroll.json</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <!-- gh must be on PATH; `workstreams` is optional (the repo's workstreams.mjs is the fallback). -->
+    <key>PATH</key>
+    <string>/etc/profiles/per-user/tschuehly/bin:/run/current-system/sw/bin:/opt/homebrew/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StartInterval</key>
+  <integer>300</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/tschuehly/.pi-workbench/cockpit-brief/collect.err.log</string>
+</dict>
+</plist>
