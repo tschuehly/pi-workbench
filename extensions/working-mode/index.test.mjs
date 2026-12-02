@@ -292,6 +292,26 @@ test("Orchestration Cockpit posts the Cockpit guidance: one worker per Workstrea
   s.session.dispose();
 });
 
+test("Cockpit carries the loop-card rules and says the lead checks them, not dispatch", () => {
+  const cockpit = axes.orchestration.values.Cockpit;
+  for (const rule of [
+    /two versioned decisions: a Plan card .* a Result card/,
+    /loop-cards-cli\.mjs render/,
+    /with `material` on the card/,
+    /never grants a merge, deploy, send or spend/,
+    /Zero cards is correct when nothing needs Thomas/,
+    /After 3 fix rounds on an unchanged plan, stop and post the Result as held/,
+    /names the person or outcome affected and the consequence, with one concrete example/,
+    /"What\?" or a question is not consent/,
+    /You check these loop rules yourself; nothing enforces them at dispatch or across Chats/,
+    /at most 3 New lines, cleared when Thomas marks them Seen/,
+    /folds to one line/,
+    /withdraw \(`retract`\)/,
+    /one save point per worker/,
+  ]) assert.match(cockpit, rule);
+  assert.doesNotMatch(cockpit, /\bCrew\b/, "the rename to Crew is a separate migration");
+});
+
 test("Cockpit sets where questions live; Attention alone decides whether and how Thomas is contacted", () => {
   const cockpit = axes.orchestration.values.Cockpit;
   // No unconditional ping: every outward contact line defers to the Attention axis.
