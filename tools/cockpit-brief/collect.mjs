@@ -15,7 +15,7 @@ const CMD_TIMEOUT_MS = 30_000;
 const MAX_CHANGES = 20;
 const MAX_WATCH_BATCHES = 100;
 const ORDER = ["Hold", "Unknown", "Ready for judgment", "Waiting", "Routine", "Closed"];
-const VIEW_FIELDS = "headRefOid,state,isDraft,mergeStateStatus,reviewDecision,url,statusCheckRollup";
+const VIEW_FIELDS = "headRefOid,state,isDraft,mergeStateStatus,reviewDecision,url,statusCheckRollup,autoMergeRequest";
 // Read-only query. Authors and timestamps only: no body field is ever requested.
 const THREADS_QUERY = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){
 reviewThreads(first:100){pageInfo{hasNextPage} nodes{isResolved comments(last:20){nodes{createdAt author{__typename login}}}}}
@@ -79,7 +79,11 @@ export function collect(opts) {
     const add = (lane, item) => (lanes[lane] ??= { items: [] }).items.push(item);
     for (const pr of prs) add(pr.entry.lane, prItem(pr, state, coverage));
     for (const item of workerItems(state, workers, coverage.workers)) add("workers", item);
-    for (const lane of Object.values(lanes)) lane.items.sort((a, b) => ORDER.indexOf(a.assessment) - ORDER.indexOf(b.assessment));
+    for (const lane of Object.values(lanes)) {
+      lane.items.sort((a, b) => ORDER.indexOf(a.assessment) - ORDER.indexOf(b.assessment));
+      // An assessment holds for the moment the sources were read, never as current readiness.
+      lane.items = lane.items.map(({ assessment, ...item }) => ({ ...item, assessment: `${assessment} when checked`, checkedAt: nowIso }));
+    }
 
     const brief = { generatedAt: nowIso, coverage, lanes, unassigned_activity_count: state.unassigned };
     writeAtomic(opts.out, brief); // brief before cursors: a crash in between replays the same changes into the old state
@@ -151,6 +155,7 @@ function readPr(src, state, entry, note, baseDir) {
   const current = {
     head: obs.head, state: obs.state, draft: obs.draft, merge: obs.merge, review: obs.review,
     checks: checksText(obs.checks), unresolved: obs.unresolvedText, evidence: evidenceText(cards.result),
+    auto_merge: obs.autoMerge === null ? "unknown" : obs.autoMerge ? "armed" : "off",
   };
   const newest = obs.comments.reduce((max, c) => (c.at > max ? c.at : max), pr.commentsCursor ?? "");
   if (pr.last === undefined) {
@@ -158,7 +163,7 @@ function readPr(src, state, entry, note, baseDir) {
     pr.baselineHead = obs.head;
   } else {
     if (pr.last.head !== obs.head) note(key, `head ${short(pr.last.head)} → ${short(obs.head)}: evidence may be stale`);
-    for (const field of ["state", "draft", "merge", "review", "checks", "unresolved", "evidence"]) {
+    for (const field of ["state", "draft", "merge", "review", "checks", "unresolved", "evidence", "auto_merge"]) {
       if (pr.last[field] !== current[field]) note(key, `${field} ${pr.last[field] || "none"} → ${current[field] || "none"}`);
     }
     const fresh = obs.comments.filter((c) => c.human && c.at > (pr.commentsCursor ?? ""));
@@ -211,6 +216,7 @@ function observePr(src, entry) {
     url: /^https:\/\/github\.com\//.test(view.url ?? "") ? view.url : `https://github.com/${entry.repo}/pull/${entry.number}`,
     head: String(view.headRefOid), state: token(view.state), draft: view.isDraft === true,
     merge: token(view.mergeStateStatus ?? ""), review: token(view.reviewDecision ?? ""),
+    autoMerge: view.autoMergeRequest === undefined ? null : Boolean(view.autoMergeRequest), // null: not read
     checks: summarizeChecks(view.statusCheckRollup ?? []),
     unresolved, threadsComplete: complete, unresolvedText: `${unresolved}${complete ? "" : "+"}`, comments,
   };
@@ -249,6 +255,8 @@ export function assessPr({ entry, obs, cards, gaps: sourceGaps = [] }) {
     if (obs.draft) blockers.push("draft");
     if (obs.review === "CHANGES_REQUESTED") blockers.push("changes requested");
     if (obs.merge === "DIRTY") blockers.push("merge conflicts");
+    if (obs.autoMerge) blockers.push("automatic merge is armed: it could land without Thomas's verdict");
+    else if (obs.autoMerge === null) gaps.push("automatic merge state not read");
     if (!obs.threadsComplete) gaps.push("more than 100 review threads: not all checked");
     if (obs.checks.total === 0) gaps.push("no checks reported");
     if (obs.checks.skipped) gaps.push(`${obs.checks.skipped} check(s) skipped`);

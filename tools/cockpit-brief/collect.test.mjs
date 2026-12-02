@@ -15,9 +15,9 @@ const GREEN = [
 ];
 const human = (at, login = "alice", extra = {}) => ({ createdAt: at, author: { __typename: "User", login }, ...extra });
 
-function pr({ head = HEAD, draft = false, checks = GREEN, unresolved = 0, comments = [] } = {}) {
+function pr({ head = HEAD, draft = false, checks = GREEN, unresolved = 0, comments = [], autoMergeRequest = null } = {}) {
   return {
-    view: { headRefOid: head, state: "OPEN", isDraft: draft, mergeStateStatus: "CLEAN", reviewDecision: "", url: "https://github.com/o/r/pull/1", statusCheckRollup: checks },
+    view: { headRefOid: head, state: "OPEN", isDraft: draft, mergeStateStatus: "CLEAN", reviewDecision: "", url: "https://github.com/o/r/pull/1", statusCheckRollup: checks, autoMergeRequest },
     threads: {
       reviewThreads: { pageInfo: { hasNextPage: false }, nodes: Array.from({ length: unresolved }, () => ({ isResolved: false, comments: { nodes: [] } })) },
       comments: { nodes: comments }, reviews: { nodes: [] },
@@ -58,14 +58,29 @@ const byId = (brief) => JSON.stringify(brief.lanes);
 test("ready for judgment only with a passing Result for the current head and a green PR", () => {
   const w = world();
   ok(w.run());
-  assert.equal(w.item().assessment, "Ready for judgment");
+  assert.equal(w.item().assessment, "Ready for judgment when checked");
+  assert.equal(w.item().checkedAt, w.brief().generatedAt);
   assert.equal(w.item().needs_thomas, true);
+});
+
+test("an armed automatic merge holds even when everything is green; an unread auto-merge state is Unknown", () => {
+  const armed = world({ gh: { "o/r#1": pr({ autoMergeRequest: { enabledAt: "2026-12-02T20:00:00Z", mergeMethod: "SQUASH" } }) } });
+  ok(armed.run());
+  assert.equal(armed.item().assessment, "Hold when checked");
+  assert.equal(armed.item().why, "automatic merge is armed: it could land without Thomas's verdict");
+  assert.equal(armed.item().needs_thomas, false);
+  const view = pr().view;
+  delete view.autoMergeRequest;
+  const unread = world({ gh: { "o/r#1": { ...pr(), view } } });
+  ok(unread.run());
+  assert.equal(unread.item().assessment, "Unknown when checked");
+  assert.match(unread.item().why, /automatic merge state not read/);
 });
 
 test("green PR with no Result card is Unknown, not Ready", () => {
   const w = world({ cards: {} });
   ok(w.run());
-  assert.equal(w.item().assessment, "Unknown");
+  assert.equal(w.item().assessment, "Unknown when checked");
   assert.match(w.item().why, /no Plan joined; no Result joined/);
   assert.equal(w.item().needs_thomas, false);
 });
@@ -73,25 +88,25 @@ test("green PR with no Result card is Unknown, not Ready", () => {
 test("hold on an unresolved review thread even when CI is green and every evidence row passes", () => {
   const w = world({ gh: { "o/r#1": pr({ unresolved: 1 }) } });
   ok(w.run());
-  assert.equal(w.item().assessment, "Hold");
+  assert.equal(w.item().assessment, "Hold when checked");
   assert.match(w.item().why, /^1 unresolved review thread/);
 });
 
 test("hold plus the gap on a failing or missing evidence row, and on a draft", () => {
   const w = world({ cards: { plan, result: result({ verified: [{ id: "e1", status: "fail" }] }) }, gh: { "o/r#1": pr({ draft: true, checks: [] }) } });
   ok(w.run());
-  assert.equal(w.item().assessment, "Hold");
+  assert.equal(w.item().assessment, "Hold when checked");
   assert.match(w.item().why, /draft; evidence e1: fail; evidence e2: missing \(no Result row\)\. Gaps: no checks reported/);
 });
 
 test("unknown on a skipped check or no checks at all", () => {
   const skipped = world({ gh: { "o/r#1": pr({ checks: [...GREEN, { __typename: "CheckRun", name: "e2e", status: "COMPLETED", conclusion: "SKIPPED" }] }) } });
   ok(skipped.run());
-  assert.equal(skipped.item().assessment, "Unknown");
+  assert.equal(skipped.item().assessment, "Unknown when checked");
   assert.match(skipped.item().why, /1 check\(s\) skipped/);
   const absent = world({ gh: { "o/r#1": pr({ checks: [] }) } });
   ok(absent.run());
-  assert.equal(absent.item().assessment, "Unknown");
+  assert.equal(absent.item().assessment, "Unknown when checked");
   assert.match(absent.item().why, /no checks reported/);
 });
 
@@ -99,7 +114,7 @@ test("unknown when a card is unreadable", () => {
   const w = world();
   w.card("result.json", "{not json");
   ok(w.run());
-  assert.equal(w.item().assessment, "Unknown");
+  assert.equal(w.item().assessment, "Unknown when checked");
   assert.match(w.item().why, /Result card unreadable/);
   assert.equal(w.brief().coverage.cards.ok, false);
 });
@@ -108,7 +123,7 @@ test("unknown when gh fails, never zero findings", () => {
   const w = world({ gh: { "o/r#1": { error: "HTTP 502: Bad Gateway" } } });
   ok(w.run());
   const item = w.item();
-  assert.equal(item.assessment, "Unknown");
+  assert.equal(item.assessment, "Unknown when checked");
   assert.match(item.why, /GitHub not read: review threads and checks not checked/);
   assert.doesNotMatch(item.why, /\b0 unresolved/);
   assert.deepEqual({ ok: w.brief().coverage.github.ok, lastOk: w.brief().coverage.github.lastOk }, { ok: false, lastOk: null });
@@ -123,7 +138,7 @@ test("a head change makes the evidence stale: flagged, recorded, and Unknown", (
   ok(w.run());
   const item = w.item();
   assert.equal(item.evidence_may_be_stale, true);
-  assert.equal(item.assessment, "Unknown");
+  assert.equal(item.assessment, "Unknown when checked");
   assert.match(item.why, /stale head: Result checked aaaaaaa, PR head is bbbbbbb/);
   assert.ok(item.what_changed.some((line) => line.endsWith("head aaaaaaa → bbbbbbb: evidence may be stale")));
 });
@@ -178,7 +193,7 @@ test("possibly stale Worker: working with no update for more than 2 h", () => {
   ok(w.run());
   const items = w.brief().lanes.workers?.items ?? [];
   assert.deepEqual(items.map((item) => item.item_id), ["wkr-old"]);
-  assert.equal(items[0].assessment, "Unknown");
+  assert.equal(items[0].assessment, "Unknown when checked");
   assert.match(items[0].why, /^possibly stale: reports working but no update for 2\.5 h/);
 });
 
