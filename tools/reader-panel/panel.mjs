@@ -104,14 +104,12 @@ const persona = (id) => readFileSync(path.join(HERE, "prompts", `${id}.md`), "ut
 
 export function readerPrompt({ personaId, model, text, shots, output, decisions }) {
   const shotLines = shots.length ? shots.map((s) => `- ${s.label}: ${s.path}`).join("\n") : "- (none: judge from the text alone)";
-  return SCHEMA_TEXT
-    .replace("{{persona}}", persona(personaId))
-    .replace("{{personaId}}", personaId)
-    .replace("{{model}}", model)
-    .replace("{{output}}", output)
-    .replace("{{screenshots}}", shotLines)
-    .replace("{{decisions}}", decisions.map((b) => `- ${b.key}: ${b.decide.options.map((o) => `"${o}"`).join(", ")}`).join("\n") || "- (none)")
-    .replace("{{page}}", text);
+  const vals = {
+    persona: persona(personaId), personaId, model, output, screenshots: shotLines, page: text,
+    decisions: decisions.map((b) => `- ${b.key}: ${b.decide.options.map((o) => `"${o}"`).join(", ")}`).join("\n") || "- (none)",
+  };
+  // One pass with a function: "$&" or "{{output}}" inside the Page's text stays literal.
+  return SCHEMA_TEXT.replace(/\{\{(\w+)\}\}/g, (m, k) => vals[k] ?? m);
 }
 
 export async function prepare(target, out, { shots = true } = {}) {

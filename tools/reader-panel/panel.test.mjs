@@ -9,6 +9,7 @@ const PAGE = `<!doctype html><html><head><title>Ignored title</title><style>.x{}
 <header><h1>Your window</h1></header>
 <section atl-key="start"><h2>Start here</h2><p>Approve the plan &amp; judge <strong>two</strong> builds.</p>
   <p atl-key="why">Why now: it waited since 17 Nov.</p>
+  <p atl-key="cost">Costs $& per {{output}} run.</p>
   <p>After the child.</p></section>
 <section atl-key="design">
   <div class="row" atl-key="q-places" atl-decide="Share one pair|Each gets its own pair" atl-rec="Share one pair">
@@ -23,7 +24,7 @@ const blocks = extractBlocks(PAGE);
 const byKey = (k) => blocks.find((b) => b.key === k);
 
 test("prepare: text is keyed by atl-key address; child Keys keep their own text", () => {
-  assert.deepEqual(blocks.map((b) => b.key), ["(no key)", "start", "start/why", "design", "design/q-places", "plan", "plan/change"]);
+  assert.deepEqual(blocks.map((b) => b.key), ["(no key)", "start", "start/why", "start/cost", "design", "design/q-places", "plan", "plan/change"]);
   assert.equal(byKey("start").text, "Start here\nApprove the plan & judge two builds.\nAfter the child.");
   assert.equal(byKey("start/why").text, "Why now: it waited since 17 Nov.");
   assert.equal(byKey("(no key)").text, "Your window", "head, title, style and script are not visible text");
@@ -32,7 +33,7 @@ test("prepare: text is keyed by atl-key address; child Keys keep their own text"
 });
 
 test("prepare: card content is locked, the rest is not", () => {
-  assert.deepEqual(blocks.map((b) => b.locked), [false, false, false, false, false, true, true]);
+  assert.deepEqual(blocks.map((b) => b.locked), [false, false, false, false, false, false, true, true]);
 });
 
 test("prepare: writes 12 prompts (4 personas × 3 families), page text, blocks and manifest; screenshots optional", async () => {
@@ -50,7 +51,8 @@ test("prepare: writes 12 prompts (4 personas × 3 families), page text, blocks a
     assert.match(prompt, /explain each label the first time/);
     assert.match(prompt, /\(none: judge from the text alone\)/);
     assert.ok(prompt.includes(m.reads.find((r) => r.persona === "thomas").output));
-    assert.doesNotMatch(prompt, /\{\{\w+\}\}/, "every placeholder is filled");
+    assert.ok(prompt.includes("[start/cost]\nCosts $& per {{output}} run."), "page text is inserted literally");
+    assert.doesNotMatch(prompt.replace("{{output}} run", ""), /\{\{\w+\}\}/, "every placeholder is filled");
     assert.deepEqual(JSON.parse(readFileSync(path.join(dir, "run", "manifest.json"), "utf8")).reads.length, 12);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
