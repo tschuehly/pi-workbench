@@ -2,11 +2,12 @@
 // Cockpit return brief (README.md): one bounded, read-only, model-free pass over Workstream events, Worker status files
 // and enrolled PRs, published as one atomically replaced JSON brief. It never starts, steers, retries or approves work.
 import { execFileSync } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { linkSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { offerRef, validatePlan, validateResult } from "../../extensions/atelier/loop-cards.mjs";
 
 const STALE_WORKER_MS = 2 * 3600_000;
 const GH_TIMEOUT_MS = 60_000; // SIGTERM on expiry; gh holds no lock of ours
@@ -207,27 +208,21 @@ function readCards(entry, baseDir) {
   return cards;
 }
 
-const isId = (value) => typeof value === "string" && /^[\w.:-]{1,100}$/.test(value);
-const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
-const validPlan = (plan) => isObject(plan) && typeof plan.item_id === "string" && Array.isArray(plan.evidence) && plan.evidence.length > 0
-  && plan.evidence.every((e) => isObject(e) && isId(e.id)) && new Set(plan.evidence.map((e) => e.id)).size === plan.evidence.length;
-const validResult = (result) => isObject(result) && typeof result.item_id === "string" && typeof result.approved_plan_ref === "string"
-  && typeof result.candidate_ref === "string" && Array.isArray(result.verified) && result.verified.length > 0
-  && result.verified.every((row) => isObject(row) && isId(row.id) && ["pass", "fail", "missing"].includes(row.status));
-
-/** A Plan's offer ref: sha256 over its canonical JSON (keys sorted at every level). */
-export function planRef(plan) {
-  const canonical = (value) => (Array.isArray(value) ? `[${value.map(canonical).join(",")}]`
-    : isObject(value) ? `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`).join(",")}}`
-    : JSON.stringify(value));
-  return createHash("sha256").update(canonical(plan)).digest("hex");
+/**
+ * The loop-cards module's own validation. The approved-Plan ref is checked separately (it may be pinned by the
+ * enrollment's plan_ref_sha), so the Result is validated with that one field set to the Plan's offerRef.
+ */
+function checkCards(plan, result) {
+  const planOk = plan !== undefined && validatePlan(plan).length === 0;
+  const resultOk = planOk && result !== null && typeof result === "object" && !Array.isArray(result)
+    && validateResult({ ...result, approved_plan_ref: offerRef(plan) }, plan).length === 0;
+  return { planOk, resultOk };
 }
 
-const rowsOf = (result) => (validResult(result) ? result.verified : []);
 const evidenceText = (result) => {
   if (!result) return "none";
-  if (!validResult(result)) return "malformed";
-  const count = (status) => result.verified.filter((row) => row.status === status).length;
+  if (!Array.isArray(result.verified) || typeof result.candidate_ref !== "string") return "malformed";
+  const count = (status) => result.verified.filter((row) => row?.status === status).length;
   return `${short(result.candidate_ref)}: ${count("pass")} pass, ${count("fail")} fail, ${count("missing")} missing`;
 };
 
@@ -310,25 +305,25 @@ export function assessPr({ entry, obs, cards, gaps: sourceGaps = [] }) {
     if (obs.checks.pending) gaps.push(`${obs.checks.pending} check(s) pending`);
   }
   const { plan, result } = cards;
-  const planOk = validPlan(plan);
-  const resultOk = validResult(result);
+  const { planOk, resultOk } = checkCards(plan, result);
   if (cards.planError) gaps.push("Plan card unreadable");
   else if (!plan) gaps.push("no Plan joined");
-  else if (!planOk) gaps.push("Plan card malformed");
+  else if (!planOk) gaps.push("Plan card invalid");
   if (cards.resultError) gaps.push("Result card unreadable");
   else if (!result) gaps.push("no Result joined");
-  else if (!resultOk) gaps.push("Result card malformed");
-  if ([planOk && plan, resultOk && result].some((card) => card && card.item_id !== entry.item_id)) gaps.push(`cards are not all for ${entry.item_id}`);
+  else if (planOk && !resultOk) gaps.push("Result card invalid against its Plan");
+  if ([plan, result].some((card) => card && typeof card === "object" && card.item_id !== entry.item_id)) gaps.push(`cards are not all for ${entry.item_id}`);
   if (resultOk) {
-    for (const row of result.verified) if (row.status !== "pass") blockers.push(`evidence ${row.id}: ${row.status}`);
+    const strip = (ref) => String(ref).replace(/^sha256:/, "");
+    if (strip(result.approved_plan_ref) !== strip(entry.plan_ref_sha ?? offerRef(plan))) gaps.push("Result's approved Plan ref does not match the joined Plan");
+    // Held as loop-cards' renderResult holds: a non-pass row, a clean-VM pass of another revision, a missing clean review.
+    for (const row of result.verified) {
+      if (row.status !== "pass") blockers.push(`evidence ${row.id}: ${row.status}`);
+      else if (row.produced_by.kind === "vm-clean" && row.produced_by.revision !== result.candidate_ref) blockers.push(`evidence ${row.id}: ran on a different revision`);
+    }
+    const atHead = (result.reviews ?? []).filter((review) => review.head === result.candidate_ref);
+    if (plan.requires_clean_review && !(atHead.length && atHead.every((review) => review.open_findings === 0))) blockers.push("no clean independent review at this head");
     if (obs && result.candidate_ref !== obs.head) gaps.push(`stale head: Result checked ${short(result.candidate_ref)}, PR head is ${short(obs.head)}`);
-  }
-  if (planOk && resultOk) {
-    const strip = (ref) => ref.replace(/^sha256:/, "");
-    if (strip(result.approved_plan_ref) !== strip(entry.plan_ref_sha ?? planRef(plan))) gaps.push("Result's approved Plan ref does not match the joined Plan");
-    const promised = plan.evidence.map((e) => e.id);
-    const ids = result.verified.map((row) => row.id);
-    if (ids.length !== promised.length || new Set(ids).size !== ids.length || !promised.every((id) => ids.includes(id))) gaps.push("evidence ids do not match the Plan");
   }
   if (blockers.length) return ["Hold", `${blockers.join("; ")}${gaps.length ? `. Gaps: ${gaps.join("; ")}` : ""}`];
   if (gaps.length) return ["Unknown", gaps.join("; ")];
@@ -339,7 +334,7 @@ function prItem({ entry, key, obs, error, pr, cards }, state, coverage) {
   const historyGap = entry.workstream_id && !coverage.workstreams.ok ? ["Workstream history not fully read"] : [];
   const [assessment, reason] = assessPr({ entry, obs, cards, gaps: historyGap });
   const head = obs?.head ?? pr.last?.head;
-  const candidate = validResult(cards.result) ? cards.result.candidate_ref : undefined;
+  const candidate = typeof cards.result?.candidate_ref === "string" ? cards.result.candidate_ref : undefined;
   // With a Result, staleness is exact; without one, a head move since the baseline is the only signal.
   const staleHead = Boolean(head && (candidate ? candidate !== head : pr.baselineHead && head !== pr.baselineHead));
   const why = [

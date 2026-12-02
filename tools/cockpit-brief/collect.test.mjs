@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { offerRef, renderPlan, renderResult } from "../../extensions/atelier/loop-cards.mjs";
 
 const COLLECT = path.join(path.dirname(fileURLToPath(import.meta.url)), "collect.mjs");
 const NOW = "2026-12-03T08:00:00.000Z";
@@ -15,10 +15,6 @@ const GREEN = [
   { __typename: "StatusContext", context: "lint", state: "SUCCESS", targetUrl: "https://ci.example/2" },
 ];
 const human = (at, login = "alice", extra = {}) => ({ createdAt: at, author: { __typename: "User", login }, ...extra });
-const canonical = (value) => (Array.isArray(value) ? `[${value.map(canonical).join(",")}]`
-  : value && typeof value === "object" ? `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`).join(",")}}`
-  : JSON.stringify(value));
-const offerRef = (card) => createHash("sha256").update(canonical(card)).digest("hex");
 
 function pr({ head = HEAD, draft = false, checks = GREEN, unresolved = 0, comments = [], autoMergeRequest = null, merge = "CLEAN", threadsHead = head, pageInfo = { hasNextPage: false } } = {}) {
   return {
@@ -30,8 +26,12 @@ function pr({ head = HEAD, draft = false, checks = GREEN, unresolved = 0, commen
     },
   };
 }
-const plan = { item_id: "item-1", outcome: "two records stay apart", evidence: [{ id: "e1", expected: "replay" }, { id: "e2", expected: "test" }] };
-const result = (overrides = {}, forPlan = plan) => ({ item_id: "item-1", approved_plan_ref: offerRef(forPlan), candidate_ref: HEAD, verified: [{ id: "e1", status: "pass" }, { id: "e2", status: "pass" }], ...overrides });
+// Valid loop cards (extensions/atelier/loop-cards.mjs): a Plan, and a Result approved against its offerRef.
+const RUN = "https://github.com/o/r/actions/runs/1";
+const ev = (id) => ({ id, expected: "both records remain", method: "replay", artifact_kind: "log", what_thomas_sees: "Show me two records surviving the replay on the PR head; I will judge the merge." });
+const plan = { item_id: "item-1", workstream_id: "ws-x", lane: "embabel", outcome: "two records stay apart", why_now: "a collision merged customers", proposed_change: "key records by full id", evidence: [ev("e1"), ev("e2")], keep_fixed: [], ask_first: [], required_actions: [] };
+const row = (id, status = "pass", producedBy = { kind: "ci", url: RUN }) => ({ id, status, observed: status === "missing" ? "the run did not produce it" : "as expected", artifact_refs: status === "missing" ? [] : [RUN], produced_by: producedBy });
+const result = (overrides = {}, forPlan = plan) => ({ item_id: "item-1", approved_plan_ref: offerRef(forPlan), candidate_ref: HEAD, what_changed: "records keyed by full id", verified: [row("e1"), row("e2")], risk: "low", not_done: [], required_actions: [], round: 1, ...overrides });
 /** The Workstream store's own file format (packages/workstream-store/src/adapters.js). */
 const store = (events) => ({ formatVersion: 1, eventRetention: 1000, nextSequence: (events.at(-1)?.sequence ?? 0) + 1, workstreams: {}, idempotency: {}, events });
 const created = { sequence: 1, workstreamId: "ws-x", revision: 1, records: [{ type: "workstream.created" }] };
@@ -112,6 +112,22 @@ test("an armed automatic merge holds even when everything is green; an unread au
   assert.match(unread.item().why, /automatic merge state not read/);
 });
 
+test("end to end: a Plan rendered by loop-cards and a Result approved against its real offerRef are Ready on a clean, green PR", () => {
+  const approved = /atl-ver="([0-9a-f]{64})"/.exec(renderPlan(plan))[1]; // the version Thomas answers on the Page
+  const card = { ...result(), approved_plan_ref: approved };
+  assert.match(renderResult(card, plan), /Ready for judgment\./);
+  const w = world({ cards: { plan, result: card } });
+  ok(w.run());
+  assert.equal(w.item().assessment, "Ready for judgment when checked");
+  // loop-cards holds a clean-VM pass of another revision; so does the brief.
+  const elsewhere = { ...card, verified: [row("e1"), row("e2", "pass", { kind: "vm-clean", revision: "b".repeat(40) })] };
+  assert.match(renderResult(elsewhere, plan), /Held: 1 of 2 promised evidence ran on a different revision/);
+  const held = world({ cards: { plan, result: elsewhere } });
+  ok(held.run());
+  assert.equal(held.item().assessment, "Hold when checked");
+  assert.match(held.item().why, /evidence e2: ran on a different revision/);
+});
+
 test("green PR with no Result card is Unknown, not Ready", () => {
   const w = world({ cards: {} });
   ok(w.run());
@@ -126,11 +142,12 @@ test("review 1: unrelated evidence never yields Ready (item ids, approved Plan r
     ["approved Plan ref of another Plan", { plan, result: result({ approved_plan_ref: offerRef({ ...plan, outcome: "something else" }) }) }, /Result's approved Plan ref does not match the joined Plan/],
     ["Result for another item", { plan, result: result({ item_id: "item-2" }) }, /cards are not all for item-1/],
     ["Plan for another item", { plan: otherPlan, result: result({}, otherPlan) }, /cards are not all for item-1/],
-    ["an extra evidence row", { plan, result: result({ verified: [{ id: "e1", status: "pass" }, { id: "e2", status: "pass" }, { id: "e3", status: "pass" }] }) }, /evidence ids do not match the Plan/],
-    ["a promised row left out", { plan, result: result({ verified: [{ id: "e1", status: "pass" }] }) }, /evidence ids do not match the Plan/],
-    ["a row without an id", { plan, result: result({ verified: [{ id: "e1", status: "pass" }, { status: "pass" }] }) }, /Result card malformed/],
-    ["no verified rows array", { plan, result: result({ verified: "all good" }) }, /Result card malformed/],
-    ["a Plan without evidence", { plan: { item_id: "item-1" }, result: result({}, { item_id: "item-1" }) }, /Plan card malformed/],
+    ["an extra evidence row", { plan, result: result({ verified: [row("e1"), row("e2"), row("e3")] }) }, /Result card invalid against its Plan/],
+    ["a promised row left out", { plan, result: result({ verified: [row("e1")] }) }, /Result card invalid against its Plan/],
+    ["a row without an id", { plan, result: result({ verified: [row("e1"), { ...row("e2"), id: undefined }] }) }, /Result card invalid against its Plan/],
+    ["a row without produced_by", { plan, result: result({ verified: [row("e1"), { ...row("e2"), produced_by: undefined }] }) }, /Result card invalid against its Plan/],
+    ["no verified rows array", { plan, result: result({ verified: "all good" }) }, /Result card invalid against its Plan/],
+    ["a Plan without evidence", { plan: { ...plan, evidence: [] }, result: result({}, { ...plan, evidence: [] }) }, /Plan card invalid/],
   ];
   for (const [name, cards, why] of cases) {
     const w = world({ cards });
@@ -176,7 +193,7 @@ test("hold on an unresolved review thread even when CI is green and every eviden
 });
 
 test("hold plus the gap on a failing or missing evidence row, and on a draft", () => {
-  const w = world({ cards: { plan, result: result({ verified: [{ id: "e1", status: "fail" }, { id: "e2", status: "missing" }] }) }, gh: { "o/r#1": pr({ draft: true, checks: [] }) } });
+  const w = world({ cards: { plan, result: result({ verified: [row("e1", "fail"), row("e2", "missing")] }) }, gh: { "o/r#1": pr({ draft: true, checks: [] }) } });
   ok(w.run());
   assert.equal(w.item().assessment, "Hold when checked");
   assert.match(w.item().why, /draft; evidence e1: fail; evidence e2: missing\. Gaps: no checks reported/);
