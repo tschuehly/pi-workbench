@@ -382,34 +382,37 @@ test("round 2 / 3: three contenders for a dead lock: exactly one holds it", asyn
   const { acquireLock } = await import(COLLECT);
   const fs = (await import("node:fs")).default;
   const { syncBuiltinESMExports } = await import("node:module");
-  const dir = mkdtempSync(path.join(tmpdir(), "cockpit-brief-lock-"));
-  roots.push(dir);
-  const lock = path.join(dir, "collect.lock");
-  writeFileSync(lock, `${deadPid()} dead-token`);
-  const tokens = {};
-  const original = { renameSync: fs.renameSync, unlinkSync: fs.unlinkSync };
-  let armed = true;
-  // A's first move against the lock path: B races in just before it, C just after it.
-  const intercept = (name) => (...args) => {
-    if (!armed || args[0] !== lock) return original[name](...args);
-    armed = false;
-    tokens.B = acquireLock(lock);
-    const value = original[name](...args);
-    tokens.C = acquireLock(lock);
-    return value;
-  };
-  fs.renameSync = intercept("renameSync");
-  fs.unlinkSync = intercept("unlinkSync");
-  syncBuiltinESMExports();
-  try { tokens.A = acquireLock(lock); } finally {
-    Object.assign(fs, original);
+  /** A takes over a dead lock; at A's first call of one of `ops` on `target`, B races in just before it and C just after. */
+  const race = (ops, target) => {
+    const dir = mkdtempSync(path.join(tmpdir(), "cockpit-brief-lock-"));
+    roots.push(dir);
+    const lock = path.join(dir, "collect.lock");
+    const at = target(lock);
+    writeFileSync(lock, `${deadPid()} dead-token`);
+    const tokens = {};
+    const original = Object.fromEntries(ops.map((op) => [op, fs[op]]));
+    let armed = true;
+    for (const op of ops) fs[op] = (...args) => {
+      if (!armed || args[0] !== at) return original[op](...args);
+      armed = false;
+      tokens.B = acquireLock(lock);
+      const value = original[op](...args);
+      tokens.C = acquireLock(lock);
+      return value;
+    };
     syncBuiltinESMExports();
-  }
-  assert.equal(armed, false, "A moved against the dead lock");
-  const holders = Object.keys(tokens).filter((who) => tokens[who]);
-  assert.deepEqual(holders, ["C"], `exactly one holder, got ${holders.join(", ")}`);
-  assert.equal(readFileSync(lock, "utf8"), `${process.pid} ${tokens.C}`);
-  assert.deepEqual(readdirSync(dir), ["collect.lock"]);
+    try { tokens.A = acquireLock(lock); } finally {
+      Object.assign(fs, original);
+      syncBuiltinESMExports();
+    }
+    assert.equal(armed, false, "A reached the contested step");
+    const holders = Object.keys(tokens).filter((who) => tokens[who]);
+    assert.equal(holders.length, 1, `exactly one holder, got ${holders.join(", ")}`);
+    assert.equal(readFileSync(lock, "utf8"), `${process.pid} ${tokens[holders[0]]}`);
+    assert.deepEqual(readdirSync(dir), ["collect.lock"]);
+  };
+  race(["renameSync", "unlinkSync"], (lock) => lock); // while A removes the dead lock
+  race(["openSync"], (lock) => `${lock}.recovery`); // B finishes a whole recovery before A starts one
 });
 
 test("review 5: SIGTERM mid-pass still releases the lock", async () => {
