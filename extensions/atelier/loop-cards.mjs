@@ -3,7 +3,7 @@
 // grants a merge, deploy, send or spend. Validation checks shape and coverage, not truth: a linked run can still test
 // the wrong behaviour. offerRef goes into `atl-ver`, so a changed card cannot inherit an earlier answer.
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, realpathSync, unlinkSync, writeSync } from "node:fs";
 import path from "node:path";
 
 export const SCHEMA = "loop-card/1";
@@ -88,16 +88,27 @@ export function checkArtifacts(result, baseDir) {
  *  Page's folder `pageDir` (pass it to renderResult). Throws, before writing anything, when `dir` is not inside
  *  `pageDir` (the Atelier host serves nothing outside it) or when a file no longer has its hashed bytes. */
 export function snapshotArtifacts(result, baseDir, dir, pageDir) {
-  const inPage = path.relative(path.resolve(pageDir), path.resolve(dir));
-  if (inPage === ".." || inPage.startsWith(`..${path.sep}`) || path.isAbsolute(inPage)) throw new Error(`snapshot dir ${dir} is not inside --page-dir ${pageDir}: the Page could not open its kept copies`);
+  const { realDir, realPage } = snapshotDirIn(dir, pageDir);
   const kept = localArtifacts(result, baseDir).map((a) => ({ ...a, bytes: readFileSync(a.file) }));
   for (const { ref, hash, bytes } of kept) if (sha256(bytes) !== hash) throw new Error(`artifact ${ref} changed: its bytes no longer match the sha256 in the ref`);
   return kept.map(({ ref, hash, file, bytes }) => {
     const ext = path.extname(file);
-    const copy = publish(path.join(dir, `${hash}${/^\.[A-Za-z0-9]{1,16}$/.test(ext) ? ext : ""}`), bytes);
-    const href = path.relative(path.resolve(pageDir), path.resolve(copy)).split(path.sep).map(encodeURIComponent).join("/");
+    const name = `${hash}${/^\.[A-Za-z0-9]{1,16}$/.test(ext) ? ext : ""}`, copy = publish(path.join(realDir, name), bytes);
+    const href = path.relative(realPage, copy).split(path.sep).map(encodeURIComponent).join("/");
     return { ref, file: copy, href: `${href}#sha256=${hash}` };
   });
+}
+
+/** The real paths of a snapshot `dir` (created if missing) and of the Page folder `pageDir`, after checking that the
+ *  dir is really inside the Page folder. Matches the Atelier host (host.ts `inside`): it follows symlinks and serves
+ *  nothing whose real path is outside the real root, so a symlink leading out would make every proof link a 404. */
+export function snapshotDirIn(dir, pageDir) {
+  mkdirSync(dir, { recursive: true });
+  let realPage;
+  try { realPage = realpathSync(pageDir); } catch { throw new Error(`--page-dir ${pageDir} does not exist`); }
+  const realDir = realpathSync(dir);
+  if (realDir !== realPage && !realDir.startsWith(realPage + path.sep)) throw new Error(`snapshot dir ${dir} (really ${realDir}) is not inside --page-dir ${pageDir} (really ${realPage}): the Page could not open its kept copies`);
+  return { realDir, realPage };
 }
 
 const text = (v) => typeof v === "string" && v.trim() !== "";

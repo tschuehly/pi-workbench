@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -18,11 +18,16 @@ after(() => {
   for (const s of servers) { s.closeAllConnections(); s.close(); }
   for (const root of roots) rmSync(root, { recursive: true, force: true });
 });
-/** A static HTTP server rooted at `root`, like the Atelier host serving a Page's folder: nothing outside it. */
+/** A static HTTP server rooted at `root`, like the Atelier host serving a Page's folder: it follows symlinks and
+ *  serves nothing whose real path is outside the real root (host.ts `inside`). */
 async function serve(root) {
+  const realRoot = realpathSync(root);
   const server = createServer((req, res) => {
-    const file = path.join(root, decodeURIComponent(new URL(req.url, "http://x").pathname));
-    try { if (!file.startsWith(root + path.sep)) throw new Error("outside"); res.end(readFileSync(file)); } catch { res.writeHead(404).end(); }
+    try {
+      const real = realpathSync(path.resolve(realRoot, `.${decodeURIComponent(new URL(req.url, "http://x").pathname)}`));
+      if (!real.startsWith(realRoot + path.sep)) throw new Error("outside");
+      res.end(readFileSync(real));
+    } catch { res.writeHead(404).end(); }
   });
   servers.push(server);
   server.listen(0, "127.0.0.1"); await once(server, "listening");
@@ -351,6 +356,56 @@ test("re-review 1/3: the card's proof link, opened over HTTP from the Page, serv
   const outside = render("--snapshot-dir", path.join(work, "snap"), "--page-dir", pageDir);
   assert.equal(outside.status, 1, "a kept copy outside the Page's folder cannot be served");
   assert.match(outside.stderr, /not inside --page-dir/);
+});
+
+/** A plan and a result whose proof shot.png is v1, in a work folder outside any Page folder. */
+function cardsWithShot() {
+  const work = scratch(), planFile = path.join(work, "plan.json"), resultFile = path.join(work, "result.json"), shot = path.join(work, "shot.png");
+  writeFileSync(shot, "v1");
+  const r = allPass(); r.verified[0].artifact_refs = [artifactRef(shot, "shot.png")];
+  writeFileSync(planFile, JSON.stringify(plan)); writeFileSync(resultFile, JSON.stringify(r));
+  const cli = path.join(here, "loop-cards-cli.mjs");
+  const render = (kind, ...extra) => spawnSync(process.execPath, [cli, "render", kind, kind === "plan" ? planFile : resultFile, ...(kind === "plan" ? [] : ["--plan", planFile]), ...extra], { encoding: "utf8" });
+  return { work, shot, render, hash: r.verified[0].artifact_refs[0].split("#")[1] };
+}
+const proofHref = (html, hash) => [...html.matchAll(/href="([^"]+)"/g)].map((m) => m[1].replace(/&#(\d+);/g, (_, c) => String.fromCharCode(c))).find((h) => h.endsWith(hash));
+
+test("round 4/1: containment follows symlinks the way the Atelier host does", async () => {
+  const { shot, render, hash } = cardsWithShot();
+  // A snapshot folder inside the Page folder that is a symlink to a folder outside it: the host would 404 its links.
+  const pageDir = scratch(), outside = scratch(); symlinkSync(outside, path.join(pageDir, "snapshots"));
+  for (const kind of ["result", "plan"]) {
+    const out = render(kind, "--snapshot-dir", path.join(pageDir, "snapshots"), "--page-dir", pageDir);
+    assert.equal(out.status, 1, `${kind}: a snapshot dir whose real path is outside the Page folder is refused`);
+    assert.equal(out.stdout, "");
+    assert.match(out.stderr, /not inside --page-dir/);
+  }
+  assert.deepEqual(readdirSync(outside), [], "nothing is written through the symlink");
+  // A symlinked Page folder, and a snapshot path reached through a symlink but really inside the Page: both served.
+  const realPage = scratch(), linkPage = path.join(scratch(), "page-link"); symlinkSync(realPage, linkPage);
+  mkdirSync(path.join(realPage, "kept")); const alias = path.join(scratch(), "kept-alias"); symlinkSync(path.join(realPage, "kept"), alias);
+  for (const [snap, pageDir] of [[path.join(linkPage, "snapshots"), linkPage], [alias, realPage]]) {
+    writeFileSync(shot, "v1");
+    const out = render("result", "--snapshot-dir", snap, "--page-dir", pageDir);
+    assert.equal(out.status, 0, out.stderr);
+    const href = proofHref(out.stdout, hash), page = new URL("page.html", await serve(realPage));
+    writeFileSync(shot, "v2");
+    const res = await fetch(new URL(href, page));
+    assert.equal(res.status, 200, `${snap}: ${href} resolves from the Page to ${new URL(href, page)}`);
+    assert.equal(await res.text(), "v1");
+  }
+});
+
+test("round 4/2: one command shape renders both kinds: a Plan accepts --page-dir and gets the same check", () => {
+  const { render } = cardsWithShot(), pageDir = scratch();
+  const out = render("plan", "--snapshot-dir", path.join(pageDir, "snapshots"), "--page-dir", pageDir);
+  assert.equal(out.status, 0, out.stderr);
+  assert.equal(out.stdout, `${renderPlan(plan)}\n`);
+  assert.deepEqual(readdirSync(path.join(pageDir, "snapshots")), [`${offerRef(plan)}.json`]);
+  const outside = render("plan", "--snapshot-dir", path.join(scratch(), "snap"), "--page-dir", pageDir);
+  assert.equal(outside.status, 1);
+  assert.match(outside.stderr, /not inside --page-dir/);
+  assert.equal(render("plan", "--page-dir", pageDir).status, 1, "--page-dir without --snapshot-dir is still a usage error");
 });
 
 test("re-review 2: each Decision names its card's subject, so two plans never ask the same question", () => {
