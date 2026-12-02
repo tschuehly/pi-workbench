@@ -2,8 +2,7 @@
 // Cockpit return brief (README.md): one bounded, read-only, model-free pass over Workstream events, Worker status files
 // and enrolled PRs, published as one atomically replaced JSON brief. It never starts, steers, retries or approves work.
 import { execFileSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
-import { linkSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, mkdirSync, openSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -13,8 +12,6 @@ import { CHOICES, SCHEMA, kindOf, offerRef, validatePlan, validateResult } from 
 const STALE_WORKER_MS = 2 * 3600_000;
 const GH_TIMEOUT_MS = 60_000; // SIGTERM on expiry; gh holds no lock of ours
 const MAX_CHANGES = 20;
-// shortcut: recovery locks nest at most this deep; a pass skips only if recoverers were killed at every level.
-const MAX_RECOVERY_DEPTH = 3;
 const STORE_FORMAT_VERSION = 1; // packages/workstream-store/src/adapters.js FORMAT_VERSION
 const ORDER = ["Hold", "Unknown", "Ready for judgment", "Waiting", "Routine", "Closed"];
 // One read-only query for every readiness field, so they all describe one moment. No check names, no bodies.
@@ -56,7 +53,7 @@ export function collect(opts) {
   mkdirSync(opts.state, { recursive: true, mode: 0o700 });
   const lock = path.join(opts.state, "collect.lock");
   const owner = acquireLock(lock);
-  if (!owner) return { skipped: true };
+  if (owner === null) return { skipped: true };
   try {
     const stateFile = path.join(opts.state, "cursors.json");
     const state = { items: {}, prs: {}, workers: null, workstreams: null, lastOk: {}, unassigned: 0, ...readJson(stateFile) };
@@ -461,62 +458,27 @@ function readEnrollment(file) {
   });
 }
 
-/**
- * Take the pass lock: a complete `pid token` file linked into place; the link fails while any lock exists, so a lock
- * is never replaced, only created. A live owner is never evicted, however old its lock. Returns this owner's token, or
- * null when another pass holds the lock (or is recovering it).
- */
-export function acquireLock(file, depth = 0) {
-  const token = randomBytes(16).toString("hex");
-  const temporary = `${file}.${token}.tmp`;
-  writeFileSync(temporary, `${process.pid} ${token}`, { mode: 0o600 });
-  try {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try { linkSync(temporary, file); return token; } catch (error) { if (error.code !== "EEXIST") throw error; }
-      const seen = readLock(file);
-      if (seen && alive(seen.pid)) return null;
-      if (depth >= MAX_RECOVERY_DEPTH || !recoverDeadLock(file, depth)) return null;
-    }
-    return null;
-  } finally {
-    rmSync(temporary, { force: true });
-  }
-}
+/** macOS open(2) flag (<sys/fcntl.h>): take an exclusive flock(2) as part of the open itself. */
+const O_EXLOCK = 0x20;
 
 /**
- * Remove a dead owner's lock while holding `<lock>.recovery`, itself a lock of the same kind, held only for a recheck
- * and an unlink. Safe for any number of contenders: while the dead lock exists nobody can create one (link fails), its
- * owner cannot release it, and only the one recovery holder may remove it; then every contender races on the link,
- * which exactly one wins. A recovery lock left by a killed recoverer is recovered the same way, one level up.
+ * Take the pass lock: an exclusive flock on `collect.lock`, taken atomically by open(2) with O_EXLOCK | O_NONBLOCK.
+ * The kernel grants it to one open file at a time and drops it when the holder closes it or dies, so no pid is ever
+ * judged and a crashed pass needs no recovery. The file is never removed or replaced, so every contender locks the
+ * same inode. Returns the open descriptor, or null when another pass holds the lock.
+ * shortcut: O_EXLOCK is macOS/BSD only (the collector is a LaunchAgent); another OS needs a flock binding.
  */
-function recoverDeadLock(file, depth) {
-  const recovery = `${file}.recovery`;
-  const token = acquireLock(recovery, depth + 1);
-  if (!token) return false;
-  try {
-    const seen = readLock(file);
-    if (seen && !alive(seen.pid)) unlinkSync(file);
-    return true;
-  } finally {
-    releaseLock(recovery, token);
-  }
-}
-
-/** Release only our own lock. While its owner lives, nobody else removes or replaces it, so read-then-unlink is safe. */
-export function releaseLock(file, token) {
-  if (readLock(file)?.raw === `${process.pid} ${token}`) unlinkSync(file);
-}
-
-function readLock(file) {
-  try { const raw = readFileSync(file, "utf8"); return { raw, pid: Number(raw.split(" ")[0]) }; } catch (error) {
-    if (error.code === "ENOENT") return null;
+export function acquireLock(file) {
+  if (process.platform !== "darwin") throw new Error("the cockpit-brief lock needs macOS (open with O_EXLOCK)");
+  try { return openSync(file, constants.O_RDWR | constants.O_CREAT | O_EXLOCK | constants.O_NONBLOCK, 0o600); } catch (error) {
+    if (error.code === "EAGAIN" || error.code === "EWOULDBLOCK") return null;
     throw error;
   }
 }
 
-function alive(pid) {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return true; // unreadable owner: never assume it is dead
-  try { process.kill(pid, 0); return true; } catch (error) { return error.code === "EPERM"; }
+/** Release by closing the descriptor; the file stays, so the next pass locks the same inode. */
+export function releaseLock(file, owner) {
+  if (owner !== null && owner !== undefined) closeSync(owner);
 }
 
 function writeAtomic(file, value) {

@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { offerRef, renderPlan, renderResult, snapshot } from "../../extensions/atelier/loop-cards.mjs";
 
 const COLLECT = path.join(path.dirname(fileURLToPath(import.meta.url)), "collect.mjs");
@@ -355,64 +355,113 @@ test("the brief is replaced atomically: a new file, never a partial one", () => 
   assert.deepEqual(readdirSync(path.dirname(w.out)), ["brief.json"]);
 });
 
-test("the lock prevents an overlapping pass", () => {
-  const w = world();
-  mkdirSync(w.state, { recursive: true });
-  writeFileSync(path.join(w.state, "collect.lock"), String(process.pid)); // a live holder
-  const blocked = w.run();
-  assert.equal(blocked.status, 75);
-  assert.equal(existsSync(w.out), false);
-  writeFileSync(path.join(w.state, "collect.lock"), String(deadPid())); // a crashed holder
-  ok(w.run());
-  assert.equal(existsSync(path.join(w.state, "collect.lock")), false);
-});
+/** A process that takes the pass lock, says so, and is killed with SIGKILL while holding it. */
+const crashWhileHolding = (lock) => spawnSync(process.execPath, ["--input-type=module", "-e",
+  `import { writeSync } from "node:fs"; import { acquireLock } from ${JSON.stringify(pathToFileURL(COLLECT).href)};
+   if (acquireLock(process.argv[1]) !== null) writeSync(1, "held"); process.kill(process.pid, "SIGKILL");`, lock], { encoding: "utf8" });
 
-test("review 5: the lock never evicts a live owner, however old its lock", () => {
+test("the lock prevents an overlapping pass", async () => {
+  const { acquireLock, releaseLock } = await import(COLLECT);
   const w = world();
   mkdirSync(w.state, { recursive: true });
   const lock = path.join(w.state, "collect.lock");
-  writeFileSync(lock, `${process.pid} live-owner-token`);
+  const owner = acquireLock(lock); // a live pass
+  assert.notEqual(owner, null);
+  assert.equal(w.run().status, 75);
+  assert.equal(existsSync(w.out), false);
+  releaseLock(lock, owner);
+  ok(w.run());
+});
+
+test("review 5: the lock never evicts a live owner, however old its lock", async () => {
+  const { acquireLock, releaseLock } = await import(COLLECT);
+  const w = world();
+  mkdirSync(w.state, { recursive: true });
+  const lock = path.join(w.state, "collect.lock");
+  const owner = acquireLock(lock);
   const old = new Date(Date.now() - 6 * 3600_000);
   utimesSync(lock, old, old);
   assert.equal(w.run().status, 75);
-  assert.equal(readFileSync(lock, "utf8"), `${process.pid} live-owner-token`);
+  releaseLock(lock, owner);
 });
 
-test("round 2 / 3: three contenders for a dead lock: exactly one holds it", async () => {
-  const { acquireLock } = await import(COLLECT);
+test("round 4: a holder killed with SIGKILL leaves nothing to recover: the next pass takes the lock", () => {
+  const w = world();
+  mkdirSync(w.state, { recursive: true });
+  const crashed = crashWhileHolding(path.join(w.state, "collect.lock"));
+  assert.equal(crashed.stdout, "held");
+  assert.equal(crashed.signal, "SIGKILL");
+  ok(w.run());
+  assert.equal(w.item().assessment, "Ready for judgment when checked");
+});
+
+test("round 2 / 3: contenders in this process and in other processes: exactly one holds the lock at a time", async () => {
+  const { acquireLock, releaseLock } = await import(COLLECT);
+  const dir = mkdtempSync(path.join(tmpdir(), "cockpit-brief-lock-"));
+  roots.push(dir);
+  const lock = path.join(dir, "collect.lock");
+  writeFileSync(lock, `${deadPid()} left-by-an-old-version`); // content is irrelevant to the kernel lock
+  const a = acquireLock(lock);
+  assert.notEqual(a, null, "A takes the lock");
+  assert.equal(acquireLock(lock), null, "B in the same process is refused");
+  assert.equal(crashWhileHolding(lock).stdout, "", "C in another process is refused");
+  releaseLock(lock, a);
+  const b = acquireLock(lock);
+  assert.notEqual(b, null, "after A releases, B takes it");
+  releaseLock(lock, b);
+});
+
+test("round 4: Sol's interleaving never gives two holders (A pauses on a dead lock; B recovers, holds, releases and exits; C takes it)", async () => {
+  const { acquireLock, releaseLock } = await import(COLLECT);
   const fs = (await import("node:fs")).default;
   const { syncBuiltinESMExports } = await import("node:module");
-  /** A takes over a dead lock; at A's first call of one of `ops` on `target`, B races in just before it and C just after. */
-  const race = (ops, target, argument = 0) => {
-    const dir = mkdtempSync(path.join(tmpdir(), "cockpit-brief-lock-"));
-    roots.push(dir);
-    const lock = path.join(dir, "collect.lock");
-    const at = target(lock);
-    writeFileSync(lock, `${deadPid()} dead-token`);
-    const tokens = {};
-    const original = Object.fromEntries(ops.map((op) => [op, fs[op]]));
-    let armed = true;
-    for (const op of ops) fs[op] = (...args) => {
-      if (!armed || args[argument] !== at) return original[op](...args);
-      armed = false;
-      tokens.B = acquireLock(lock);
-      const value = original[op](...args);
-      tokens.C = acquireLock(lock);
-      return value;
-    };
-    syncBuiltinESMExports();
-    try { tokens.A = acquireLock(lock); } finally {
-      Object.assign(fs, original);
-      syncBuiltinESMExports();
-    }
-    assert.equal(armed, false, "A reached the contested step");
-    const holders = Object.keys(tokens).filter((who) => tokens[who]);
-    assert.equal(holders.length, 1, `exactly one holder, got ${holders.join(", ")}`);
-    assert.equal(readFileSync(lock, "utf8"), `${process.pid} ${tokens[holders[0]]}`);
-    assert.deepEqual(readdirSync(dir), ["collect.lock"]);
+  const dir = mkdtempSync(path.join(tmpdir(), "cockpit-brief-lock-"));
+  roots.push(dir);
+  const lock = path.join(dir, "collect.lock");
+  writeFileSync(lock, "900001 dead-owner"); // left by a crashed pass
+  // Participants run in this process under fake pids; process.kill answers for them, so B can "exit".
+  const realPid = process.pid, realKill = process.kill, realRead = fs.readFileSync;
+  const dead = new Set([900001]);
+  let current = "test";
+  const as = (who, pid, act) => {
+    const before = [current, process.pid];
+    current = who;
+    Object.defineProperty(process, "pid", { value: pid, configurable: true });
+    try { return act(); } finally { current = before[0]; Object.defineProperty(process, "pid", { value: before[1], configurable: true }); }
   };
-  race(["renameSync", "unlinkSync"], (lock) => lock); // while A removes the dead lock
-  race(["linkSync"], (lock) => `${lock}.recovery`, 1); // B finishes a whole recovery before A starts one
+  const held = new Map();
+  const steps = [
+    () => held.set("B", as("B", 900002, () => acquireLock(lock))), // 2. B recovers the dead lock and takes it
+    () => { // 4. B releases and exits; C takes the lock
+      as("B", 900002, () => releaseLock(lock, held.get("B")));
+      held.delete("B");
+      dead.add(900002);
+      held.set("C", as("C", 900003, () => acquireLock(lock)));
+    },
+  ];
+  // 1. and 3.: A's reads of the lock file are its pauses (after seeing the dead lock, after reading B's pid).
+  fs.readFileSync = (...args) => {
+    const value = realRead(...args);
+    if (current === "A" && args[0] === lock && steps.length) as("test", realPid, steps.shift());
+    return value;
+  };
+  process.kill = (pid, signal) => {
+    if (pid < 900000) return realKill.call(process, pid, signal);
+    if (dead.has(pid)) throw Object.assign(new Error("kill ESRCH"), { code: "ESRCH" });
+    return true;
+  };
+  syncBuiltinESMExports();
+  try {
+    held.set("A", as("A", 900004, () => acquireLock(lock))); // 5. A judges and acts
+    while (steps.length) steps.shift()(); // an implementation without those pauses meets B and C after A
+  } finally {
+    fs.readFileSync = realRead;
+    process.kill = realKill;
+    syncBuiltinESMExports();
+  }
+  const holders = [...held].filter(([, owner]) => owner !== null && owner !== undefined).map(([who]) => who);
+  for (const [who, owner] of held) if (owner !== null && owner !== undefined) as(who, { A: 900004, C: 900003 }[who], () => releaseLock(lock, owner));
+  assert.equal(holders.length, 1, `exactly one holder, got ${holders.join(", ")}`);
 });
 
 test("review 5: SIGTERM mid-pass still releases the lock", async () => {
@@ -423,7 +472,10 @@ test("review 5: SIGTERM mid-pass still releases the lock", async () => {
   assert.ok(existsSync(lock), "the pass holds its lock");
   child.kill("SIGTERM");
   await new Promise((resolve) => child.once("exit", resolve));
-  assert.equal(existsSync(lock), false);
+  const { acquireLock, releaseLock } = await import(COLLECT);
+  const owner = acquireLock(lock);
+  assert.notEqual(owner, null, "the next pass gets the lock");
+  releaseLock(lock, owner);
 });
 
 test("review 4: no free text leaves the collector: comment bodies, payloads, Worker lines, check URLs, subprocess errors", () => {
@@ -564,7 +616,9 @@ test("round 3 / 3: a recoverer killed while holding the recovery lock does not s
   writeFileSync(path.join(w.state, "collect.lock.recovery"), `${deadPid()} dead-recoverer`);
   ok(w.run());
   assert.equal(w.item().assessment, "Ready for judgment when checked");
-  assert.deepEqual(readdirSync(w.state).filter((name) => name.startsWith("collect.lock")), []);
+  // A pass killed mid-way, in any state, also leaves no lock behind.
+  assert.equal(crashWhileHolding(path.join(w.state, "collect.lock")).stdout, "held");
+  ok(w.run());
 });
 
 test("enrollment is validated at the boundary", () => {
