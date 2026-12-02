@@ -123,7 +123,7 @@ test("aggregate: a flagged block keeps its flag when every rewrite is rejected, 
   const html = reportHtml(good);
   assert.match(html, /<details>/);
   assert.match(html, /thomas \(openai\/gpt-6\.2-sol\); tired-engineer \(anthropic\/claude-opus-5-5\)/);
-  assert.doesNotMatch(reportHtml(aggregate(blocks, [read("a--sol", { confusing: [spot({ why: "<b>x</b>" })] }), read("b--sol", { confusing: [spot({ why: "<b>x</b>" })] })])), /<b>x/);
+  assert.doesNotMatch(reportHtml(aggregate(blocks, [read("a--sol", { confusing: [spot({ example: "<b>x</b>" })] }), read("b--sol", { confusing: [spot({ example: "<b>x</b>" })] })])), /<\/?b[>&]/, "reader text is escaped");
 });
 
 test("aggregate: reads a prepared run directory, counting missing and non-JSON outputs as rejected", async () => {
