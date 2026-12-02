@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
@@ -619,6 +619,28 @@ test("round 3 / 3: a recoverer killed while holding the recovery lock does not s
   // A pass killed mid-way, in any state, also leaves no lock behind.
   assert.equal(crashWhileHolding(path.join(w.state, "collect.lock")).stdout, "held");
   ok(w.run());
+});
+
+test("round 5: like loop-cards, a snapshot that is a symlink is refused, and a card path that is not a regular file never blocks the pass", () => {
+  const w = world();
+  const dir = path.join(w.root, "snapshots");
+  snapshot(plan, dir);
+  const name = `${offerRef(plan)}.json`;
+  const enroll = (planRef) => writeFileSync(w.enroll, JSON.stringify([{ repo: "o/r", number: 1, item_id: "item-1", lane: "embabel", plan_ref: planRef, result_ref: "result.json" }]));
+  mkdirSync(path.join(w.root, "linked"));
+  symlinkSync(path.join(dir, name), path.join(w.root, "linked", name));
+  enroll(path.join(w.root, "linked", name));
+  ok(w.run());
+  assert.equal(w.item().assessment, "Unknown when checked", "symlinked snapshot");
+  assert.match(w.item().why, /Plan snapshot is a symlink or not a regular file/);
+  // A FIFO under a card path: a read would wait for a writer forever. It must be refused without blocking.
+  mkdirSync(path.join(w.root, "fifo"));
+  assert.equal(spawnSync("mkfifo", [path.join(w.root, "fifo", name)]).status, 0);
+  enroll(path.join(w.root, "fifo", name));
+  const run = spawnSync(process.execPath, [COLLECT, "--fixture", w.fixture, "--out", w.out, "--state", w.state, "--enroll", w.enroll, "--now", NOW], { encoding: "utf8", timeout: 5000, killSignal: "SIGKILL" });
+  assert.equal(run.status, 0, "the pass finishes");
+  assert.equal(w.item().assessment, "Unknown when checked", "FIFO card path");
+  assert.match(w.item().why, /Plan card unreadable/);
 });
 
 test("enrollment is validated at the boundary", () => {

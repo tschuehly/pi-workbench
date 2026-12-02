@@ -2,7 +2,7 @@
 // Cockpit return brief (README.md): one bounded, read-only, model-free pass over Workstream events, Worker status files
 // and enrolled PRs, published as one atomically replaced JSON brief. It never starts, steers, retries or approves work.
 import { execFileSync } from "node:child_process";
-import { closeSync, constants, mkdirSync, openSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -206,13 +206,23 @@ function readCards(entry, baseDir) {
   for (const kind of ["plan", "result"]) {
     const ref = entry[`${kind}_ref`];
     if (ref === undefined) continue;
+    const file = path.resolve(baseDir, ref);
     let card;
-    try { card = JSON.parse(readFileSync(path.resolve(baseDir, ref), "utf8")); } catch (cause) {
+    try {
+      // Opened non-blocking and checked on the open file: a FIFO or device under a card path cannot block the pass.
+      const fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK);
+      try {
+        if (!fstatSync(fd).isFile()) throw new SourceError("read-failed");
+        card = JSON.parse(readFileSync(fd, "utf8"));
+      } finally { closeSync(fd); }
+    } catch (cause) {
       cards[`${kind}Error`] = true;
-      cards.errors.push(`${entry.item_id} ${kind}: ${fileCategory(cause)}`);
+      cards.errors.push(`${entry.item_id} ${kind}: ${cause instanceof SourceError ? cause.category : fileCategory(cause)}`);
       continue;
     }
     if (isObject(card) && Object.hasOwn(card, "schema")) {
+      // As loop-cards refuses a symlinked snapshot entry (lstat): the snapshot must be the file it wrote, not a link.
+      if (lstatSync(file).isSymbolicLink()) { cards[`${kind}NotRegular`] = true; continue; }
       card = unwrapSnapshot(card, kind, ref);
       if (card === null) { cards[`${kind}Mismatch`] = true; continue; }
     }
@@ -342,10 +352,12 @@ export function assessPr({ entry, obs, cards, gaps: sourceGaps = [] }) {
   const { plan, result } = cards;
   const { planOk, refOk, resultOk } = checkCards(plan, result);
   if (cards.planError) gaps.push("Plan card unreadable");
+  else if (cards.planNotRegular) gaps.push("Plan snapshot is a symlink or not a regular file");
   else if (cards.planMismatch) gaps.push("Plan snapshot does not match its name or schema");
   else if (!plan) gaps.push("no Plan joined");
   else if (!planOk) gaps.push("Plan card invalid");
   if (cards.resultError) gaps.push("Result card unreadable");
+  else if (cards.resultNotRegular) gaps.push("Result snapshot is a symlink or not a regular file");
   else if (cards.resultMismatch) gaps.push("Result snapshot does not match its name or schema");
   else if (!result) gaps.push("no Result joined");
   else if (planOk && !refOk) gaps.push("Result's approved Plan ref does not match the joined Plan");
