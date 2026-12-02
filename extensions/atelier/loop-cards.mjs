@@ -3,7 +3,7 @@
 // grants a merge, deploy, send or spend. Validation checks shape and coverage, not truth: a linked run can still test
 // the wrong behaviour. offerRef goes into `atl-ver`, so a changed card cannot inherit an earlier answer.
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, realpathSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, unlinkSync, writeSync } from "node:fs";
 import path from "node:path";
 
 export const SCHEMA = "loop-card/1";
@@ -86,14 +86,18 @@ export function checkArtifacts(result, baseDir) {
 /** Keep each local artifact's hashed bytes as `<dir>/<sha256><ext>`, so an approved offer keeps its proof when the
  *  original file is replaced. Returns `{ref, file, href}` per artifact, `href` being the copy's URL relative to the
  *  Page's folder `pageDir` (pass it to renderResult). Throws, before writing anything, when `dir` is not inside
- *  `pageDir` (the Atelier host serves nothing outside it) or when a file no longer has its hashed bytes. */
+ *  `pageDir` (the Atelier host serves nothing outside it), when a file no longer has its hashed bytes, or when an
+ *  existing copy is a symlink, not a regular file, or holds other bytes. */
 export function snapshotArtifacts(result, baseDir, dir, pageDir) {
   const { realDir, realPage } = snapshotDirIn(dir, pageDir);
-  const kept = localArtifacts(result, baseDir).map((a) => ({ ...a, bytes: readFileSync(a.file) }));
-  for (const { ref, hash, bytes } of kept) if (sha256(bytes) !== hash) throw new Error(`artifact ${ref} changed: its bytes no longer match the sha256 in the ref`);
-  return kept.map(({ ref, hash, file, bytes }) => {
-    const ext = path.extname(file);
-    const name = `${hash}${/^\.[A-Za-z0-9]{1,16}$/.test(ext) ? ext : ""}`, copy = publish(path.join(realDir, name), bytes);
+  const copies = localArtifacts(result, baseDir).map((a) => {
+    const ext = path.extname(a.file);
+    return { ...a, bytes: readFileSync(a.file), target: path.join(realDir, `${a.hash}${/^\.[A-Za-z0-9]{1,16}$/.test(ext) ? ext : ""}`) };
+  });
+  for (const { ref, hash, bytes } of copies) if (sha256(bytes) !== hash) throw new Error(`artifact ${ref} changed: its bytes no longer match the sha256 in the ref`);
+  for (const { target, bytes } of copies) kept(target, bytes); // refuse a symlinked or different existing copy before writing any
+  return copies.map(({ ref, hash, bytes, target }) => {
+    const copy = publish(target, bytes);
     const href = path.relative(realPage, copy).split(path.sep).map(encodeURIComponent).join("/");
     return { ref, file: copy, href: `${href}#sha256=${hash}` };
   });
@@ -210,6 +214,7 @@ export const snapshot = (card, dir) => publish(path.join(dir, `${offerRef(card)}
 function publish(file, bytes) {
   const data = Buffer.from(bytes), tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
   mkdirSync(path.dirname(file), { recursive: true });
+  if (kept(file, data)) return file; // checked before writing anything
   try {
     const fd = openSync(tmp, "wx", 0o444);
     try {
@@ -218,12 +223,23 @@ function publish(file, bytes) {
     } finally { closeSync(fd); }
     try { linkSync(tmp, file); } catch (error) {
       if (error.code !== "EEXIST") throw error;
-      if (!readFileSync(file).equals(data)) throw new Error(`refusing to overwrite ${file}: it holds different content under the same name`);
+      kept(file, data); // another writer got there first
     }
   } finally {
     try { unlinkSync(tmp); } catch {}
   }
   return file;
+}
+
+/** Whether `file` already holds `data`; false when it does not exist. Throws when it is a symlink or anything else
+ *  but a regular file (lstat, not stat: the Atelier host 404s a link whose real path leaves the Page folder, and a
+ *  kept copy must not change with its target), or when it holds other bytes. */
+function kept(file, data) {
+  let st;
+  try { st = lstatSync(file); } catch (error) { if (error.code === "ENOENT") return false; throw error; }
+  if (!st.isFile()) throw new Error(`refusing ${file}: it exists but is not a regular file (a symlink or other entry)`);
+  if (!readFileSync(file).equals(data)) throw new Error(`refusing to overwrite ${file}: it holds different content under the same name`);
+  return true;
 }
 
 /** The Atelier `ask` for a card: `key` and `material` are the card's own Key address (prefix the Key it sits in), so

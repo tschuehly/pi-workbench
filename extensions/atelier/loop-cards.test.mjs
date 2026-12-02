@@ -396,6 +396,24 @@ test("round 4/1: containment follows symlinks the way the Atelier host does", as
   }
 });
 
+test("round 5: an existing kept copy or card snapshot that is a symlink is refused, even with matching bytes", () => {
+  const { render, hash: fragment } = cardsWithShot(), hash = fragment.replace("sha256=", "");
+  const pageDir = scratch(), snap = path.join(pageDir, "snapshots"), outside = scratch();
+  // Sol's case: <sha256>.png already in the snapshot dir, a symlink to a file outside the Page with the same bytes.
+  mkdirSync(snap); writeFileSync(path.join(outside, "shot.png"), "v1"); symlinkSync(path.join(outside, "shot.png"), path.join(snap, `${hash}.png`));
+  const out = render("result", "--snapshot-dir", snap, "--page-dir", pageDir);
+  assert.equal(out.status, 1, "the host would 404 a link to it");
+  assert.equal(out.stdout, "");
+  assert.match(out.stderr, /not a regular file/);
+  assert.deepEqual(readdirSync(snap), [`${hash}.png`], "nothing else is written");
+  // The same for a card snapshot: <offerRef>.json a symlink to an outside file holding the exact snapshot bytes.
+  const real = snapshot(plan, outside), dir = scratch(); symlinkSync(real, path.join(dir, path.basename(real)));
+  assert.throws(() => snapshot(plan, dir), /not a regular file/);
+  // A directory under the snapshot's name is refused the same way.
+  const dir2 = scratch(); mkdirSync(path.join(dir2, `${offerRef(plan)}.json`));
+  assert.throws(() => snapshot(plan, dir2), /not a regular file/);
+});
+
 test("round 4/2: one command shape renders both kinds: a Plan accepts --page-dir and gets the same check", () => {
   const { render } = cardsWithShot(), pageDir = scratch();
   const out = render("plan", "--snapshot-dir", path.join(pageDir, "snapshots"), "--page-dir", pageDir);
