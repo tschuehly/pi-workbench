@@ -26,12 +26,15 @@ export const CHOICES = {
 const REVISE_BY_NOTE = "To change the plan, reply or add a note: the revised plan comes back as a new card.";
 
 const FIELDS = {
-  plan: ["item_id", "workstream_id", "lane", "outcome", "why_now", "proposed_change", "evidence", "keep_fixed", "ask_first", "required_actions", "round_limit"],
-  result: ["item_id", "approved_plan_ref", "candidate_ref", "what_changed", "verified", "risk", "not_done", "required_actions", "round"],
+  plan: ["item_id", "workstream_id", "lane", "outcome", "why_now", "proposed_change", "evidence", "keep_fixed", "ask_first", "required_actions", "round_limit", "requires_clean_review"],
+  result: ["item_id", "approved_plan_ref", "candidate_ref", "what_changed", "verified", "risk", "not_done", "required_actions", "round", "reviews"],
   evidence: ["id", "expected", "method", "artifact_kind", "what_thomas_sees"],
-  verified: ["id", "status", "observed", "artifact_refs"],
+  verified: ["id", "status", "observed", "artifact_refs", "produced_by"],
+  review: ["reviewer", "head", "open_findings"],
   action: ["action", "whyOnlyYou"],
 };
+/** Who produced a row's proof, and the field each kind needs: a CI run's url, the revision a clean VM ran. */
+const PRODUCERS = { ci: "url", "vm-clean": "revision", "self-reported": undefined };
 const STATUSES = ["pass", "fail", "missing"];
 const ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/; // safe inside an atl-key address and an attribute
 
@@ -112,6 +115,7 @@ export function validatePlan(plan) {
   strings(e, p.ask_first, "plan.ask_first");
   actions(e, p.required_actions, "plan.required_actions");
   if (!Number.isInteger(p.round_limit) || p.round_limit < 1) e.push("plan.round_limit must be a positive integer");
+  if (p.requires_clean_review !== undefined && typeof p.requires_clean_review !== "boolean") e.push("plan.requires_clean_review must be true or false");
   return e;
 }
 
@@ -129,6 +133,13 @@ export function validateResult(result, approvedPlan) {
   actions(e, result.required_actions, "result.required_actions");
   if (!Number.isInteger(result.round) || result.round < 1) e.push("result.round must be a positive integer");
   else if (result.round > plan.round_limit) e.push(`result.round ${result.round} exceeds the plan's round_limit ${plan.round_limit}: post a held result instead`);
+  if (result.reviews !== undefined) {
+    if (!Array.isArray(result.reviews)) e.push("result.reviews must be a list");
+    else result.reviews.forEach((r, i) => {
+      const w = `result.reviews[${i}]`;
+      if (fields(e, r, FIELDS.review, w) && !(text(r.reviewer) && text(r.head) && Number.isInteger(r.open_findings) && r.open_findings >= 0)) e.push(`${w} needs reviewer, head and open_findings (a count)`);
+    });
+  }
   if (!Array.isArray(result.verified)) { e.push("result.verified must be a list"); return e; }
   // Coverage: exactly one Verified row per promised evidence id; no extras, no duplicates.
   const promised = new Set(plan.evidence.map((ev) => ev.id)), seen = new Set();
@@ -140,6 +151,14 @@ export function validateResult(result, approvedPlan) {
     seen.add(row.id);
     if (!STATUSES.includes(row.status)) e.push(`${w}.status must be pass, fail or missing`);
     if (!text(row.observed)) e.push(row.status === "missing" ? `${w} is missing and needs a reason in observed` : `${w}.observed is required`);
+    const by = row.produced_by;
+    if (row.status !== "missing" || by !== undefined) {
+      if (!by || !Object.hasOwn(PRODUCERS, by.kind)) e.push(`${w}.produced_by.kind must be ci, vm-clean or self-reported`);
+      else if (fields(e, by, ["kind", PRODUCERS[by.kind]].filter(Boolean), `${w}.produced_by`)) {
+        if (by.kind === "ci" && !(safeLink(by.url) && remote(by.url))) e.push(`${w}.produced_by ci needs the run's http(s) url`);
+        if (by.kind === "vm-clean" && !text(by.revision)) e.push(`${w}.produced_by vm-clean needs the revision it ran on`);
+      }
+    }
     if (!Array.isArray(row.artifact_refs)) { e.push(`${w}.artifact_refs must be a list`); return; }
     if (row.status !== "missing" && row.artifact_refs.length === 0) e.push(`${w} is ${row.status} and needs at least one artifact ref`);
     for (const ref of row.artifact_refs) {
@@ -196,24 +215,39 @@ export function renderPlan(plan) {
 export function renderResult(result, plan) {
   valid(validateResult(result, plan));
   const p = normalize(plan), rows = new Map(result.verified.map((r) => [r.id, r]));
-  const count = (status) => result.verified.filter((r) => r.status === status).length;
-  const all = p.evidence.length, missing = count("missing"), failed = count("fail");
-  const held = missing ? `Held: ${missing} of ${all} promised evidence missing.`
-    : failed && result.round === p.round_limit ? `Held: the last of ${p.round_limit} fix rounds is used and ${failed} of ${all} promised evidence failed.` : "";
+  // A clean-VM run of another revision proves nothing about this candidate: it does not count as a pass.
+  const elsewhere = (r) => r.produced_by?.kind === "vm-clean" && r.produced_by.revision !== result.candidate_ref;
+  const count = (status) => result.verified.filter((r) => r.status === status && !(status === "pass" && elsewhere(r))).length;
+  const all = p.evidence.length, passed = count("pass"), missing = count("missing"), failed = count("fail");
+  const stale = result.verified.filter((r) => r.status === "pass" && elsewhere(r)).length;
+  const atHead = (result.reviews ?? []).filter((r) => r.head === result.candidate_ref);
+  const held = [
+    missing && `${missing} of ${all} promised evidence missing`,
+    stale && `${stale} of ${all} promised evidence ran on a different revision`,
+    p.requires_clean_review && !(atHead.length && atHead.every((r) => r.open_findings === 0)) && "no clean independent review at this head",
+    failed && result.round === p.round_limit && `the last of ${p.round_limit} fix rounds is used and ${failed} of ${all} promised evidence failed`,
+  ].filter(Boolean);
+  const assessment = held.length ? held.map((h) => `<strong>Held: ${h}.</strong>`).join(" ")
+    : passed === all ? "<strong>Ready for judgment.</strong>" : `<strong>${failed} of ${all} promised evidence failed.</strong>`;
+  const producer = (by) => !by ? "" : by.kind === "ci" ? `CI run: <a href="${esc(by.url)}">${esc(by.url)}</a>`
+    : by.kind === "vm-clean" ? `clean VM at <code>${esc(by.revision)}</code>${by.revision === result.candidate_ref ? "" : " · <strong>ran on a different revision</strong>"}`
+    : "<strong>self-reported by the builder</strong>";
   return [
     `<article class="loop-card loop-result" atl-key="result-${p.item_id}" atl-ver="${offerRef(result)}">`,
     `<h3>Result · ${esc(p.lane)} · ${esc(p.outcome)}</h3>`,
-    `<p atl-key="summary">${held ? `<strong>${held}</strong> ` : ""}${count("pass")} pass · ${failed} fail · ${missing} missing · round ${result.round} of ${p.round_limit}</p>`,
+    `<p atl-key="summary">${assessment} ${passed} pass · ${failed} fail · ${missing} missing${stale ? ` · ${stale} on a different revision` : ""} · round ${result.round} of ${p.round_limit}</p>`,
     `<p atl-key="changed"><strong>What changed:</strong> ${esc(result.what_changed)}</p>`,
     `<p atl-key="candidate"><strong>Candidate:</strong> <code>${esc(result.candidate_ref)}</code></p>`,
     `<table atl-key="verified"><caption>Promised evidence, in plan order</caption><thead><tr><th>Promised</th><th>You asked to see</th><th>Status</th><th>Observed</th><th>Proof</th></tr></thead><tbody>`,
     ...p.evidence.map((ev) => {
       const r = rows.get(ev.id);
-      const proof = r.artifact_refs.map((ref) => `<a href="${esc(ref)}">${esc(ref)}</a>`).join("<br>") || "none";
-      return `<tr atl-key="${ev.id}" data-status="${r.status}"><td>${esc(ev.id)} · ${esc(ev.expected)}</td><td>${esc(ev.what_thomas_sees)}</td><td><strong>${r.status.toUpperCase()}</strong></td><td>${esc(r.observed)}</td><td>${proof}</td></tr>`;
+      const proof = [producer(r.produced_by), ...r.artifact_refs.map((ref) => `<a href="${esc(ref)}">${esc(ref)}</a>`)].filter(Boolean).join("<br>") || "none";
+      const status = `<strong>${r.status.toUpperCase()}</strong>${r.status === "pass" && elsewhere(r) ? " (not counted: ran on a different revision)" : ""}`;
+      return `<tr atl-key="${ev.id}" data-status="${r.status}"><td>${esc(ev.id)} · ${esc(ev.expected)}</td><td>${esc(ev.what_thomas_sees)}</td><td>${status}</td><td>${esc(r.observed)}</td><td>${proof}</td></tr>`;
     }),
     `</tbody></table>`,
     `<p atl-key="risk"><strong>Risk:</strong> ${esc(result.risk)}</p>`,
+    list("reviews", "Independent reviews", (result.reviews ?? []).map((r) => `${r.reviewer} at ${r.head}: ${r.open_findings} open findings`)),
     list("not-done", "Not done", result.not_done),
     onlyYou(result.required_actions),
     choices("result"),

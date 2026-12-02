@@ -33,7 +33,7 @@ const result = (p = plan) => ({
   candidate_ref: "embabel/worlds@0123abc",
   what_changed: "The guide shows the owner lookup first.",
   verified: [
-    { id: "blind-names", status: "fail", observed: "Run 2 named nobody.", artifact_refs: ["https://example.test/runs/2"] },
+    { id: "blind-names", status: "fail", observed: "Run 2 named nobody.", artifact_refs: ["https://example.test/runs/2"], produced_by: { kind: "ci", url: "https://example.test/actions/2" } },
     { id: "fresh-starts", status: "missing", observed: "All three runs shared one database.", artifact_refs: [] },
   ],
   risk: "Nothing proves it works for a first-time user.",
@@ -42,6 +42,10 @@ const result = (p = plan) => ({
   round: 1,
 });
 const errors = (r, p = plan) => validateResult(r, p).join("\n");
+const allPass = (p = plan, by = { kind: "vm-clean", revision: "embabel/worlds@0123abc" }) => ({
+  ...result(p),
+  verified: p.evidence.map((ev) => ({ id: ev.id, status: "pass", observed: "As promised.", artifact_refs: [`https://example.test/${ev.id}`], produced_by: by })),
+});
 
 test("valid plan and result pass validation", () => {
   assert.deepEqual(validatePlan(plan), []);
@@ -146,7 +150,7 @@ test("renderers are deterministic, keyed, versioned, and show every row in plan 
   assert.match(html, /<strong>Held: 1 of 2 promised evidence missing\.<\/strong> 0 pass · 1 fail · 1 missing · round 1 of 3/);
   assert.match(html, /<td>Show me the names each run gave beside the expected nine; I will judge whether two runs match exactly\.<\/td><td><strong>FAIL/, "the promise sits beside the observed result");
   const lastRound = { ...result(), round: 3 };
-  lastRound.verified[1] = { ...lastRound.verified[1], status: "pass", artifact_refs: ["https://example.test/db"] };
+  lastRound.verified[1] = { ...lastRound.verified[1], status: "pass", artifact_refs: ["https://example.test/db"], produced_by: { kind: "self-reported" } };
   assert.match(renderResult(lastRound, plan), /Held: the last of 3 fix rounds is used and 1 of 2 promised evidence failed\./);
   assert.doesNotMatch(renderResult({ ...lastRound, round: 2 }, plan), /Held/);
   const planHtml = renderPlan(plan);
@@ -206,6 +210,44 @@ test("offerRef covers the choice meanings", () => {
 test("what_thomas_sees is one sentence", () => {
   const p = clone(plan); p.evidence[0].what_thomas_sees = "Show me three runs. Then I judge.";
   assert.match(validatePlan(p).join("\n"), /what_thomas_sees must be one sentence/);
+});
+
+test("produced_by: ci needs a url, vm-clean a revision; self-reported proof is labelled; another revision is not a pass", () => {
+  for (const [by, message] of [
+    [undefined, /produced_by\.kind must be ci, vm-clean or self-reported/],
+    [{ kind: "ci" }, /ci needs the run's http\(s\) url/],
+    [{ kind: "ci", url: "javascript:alert(1)" }, /ci needs the run's http\(s\) url/],
+    [{ kind: "vm-clean" }, /vm-clean needs the revision it ran on/],
+    [{ kind: "self-reported", url: "https://example.test" }, /produced_by has unknown field url/],
+  ]) {
+    const r = result(); r.verified[0].produced_by = by;
+    assert.match(errors(r), message, JSON.stringify(by));
+  }
+  assert.match(renderResult(allPass(plan, { kind: "vm-clean", revision: "embabel/worlds@0123abc" }), plan), /<strong>Ready for judgment\.<\/strong> 2 pass/);
+  assert.match(renderResult(allPass(plan, { kind: "self-reported" }), plan), /<strong>self-reported by the builder<\/strong>/);
+  const old = allPass(plan, { kind: "vm-clean", revision: "embabel/worlds@fedcba9" });
+  const html = renderResult(old, plan);
+  assert.match(html, /<strong>Held: 2 of 2 promised evidence ran on a different revision\.<\/strong> 0 pass · 0 fail · 0 missing · 2 on a different revision/);
+  assert.match(html, /<strong>PASS<\/strong> \(not counted: ran on a different revision\).*clean VM at <code>embabel\/worlds@fedcba9<\/code> · <strong>ran on a different revision<\/strong>/);
+  assert.doesNotMatch(html, /Ready for judgment/);
+});
+
+test("requires_clean_review: Ready for judgment only with a review at candidate_ref and no open findings", () => {
+  const strict = { ...clone(plan), requires_clean_review: true }, head = "embabel/worlds@0123abc";
+  const assess = (reviews) => renderResult({ ...allPass(strict), ...(reviews && { reviews }) }, strict);
+  const HELD = /<strong>Held: no clean independent review at this head\.<\/strong>/;
+  for (const reviews of [undefined, [], [{ reviewer: "Sol", head: "embabel/worlds@fedcba9", open_findings: 0 }], [{ reviewer: "Sol", head, open_findings: 1 }],
+    [{ reviewer: "Sol", head, open_findings: 0 }, { reviewer: "Ember", head, open_findings: 2 }]]) {
+    const html = assess(reviews);
+    assert.match(html, HELD, JSON.stringify(reviews));
+    assert.doesNotMatch(html, /Ready for judgment/, JSON.stringify(reviews));
+  }
+  const clean = assess([{ reviewer: "Sol", head: "embabel/worlds@fedcba9", open_findings: 3 }, { reviewer: "Sol", head, open_findings: 0 }]);
+  assert.match(clean, /<strong>Ready for judgment\.<\/strong>/);
+  assert.match(clean, /Sol at embabel\/worlds@0123abc: 0 open findings/);
+  assert.match(renderResult(allPass(), plan), /Ready for judgment/, "a plan without the flag needs no review");
+  assert.match(validatePlan({ ...clone(plan), requires_clean_review: "yes" }).join("\n"), /requires_clean_review must be true or false/);
+  assert.match(errors({ ...allPass(strict), reviews: [{ reviewer: "Sol", head }] }, strict), /needs reviewer, head and open_findings/);
 });
 
 test("the CLI prints the card, snapshots it, and refuses an invalid one", () => {
