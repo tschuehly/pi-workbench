@@ -5,7 +5,7 @@
 // The lead launches the reads in between (README.md, "Run the panel").
 import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { modelFamily } from "../../packages/pi-execution-adapter/src/model-family.js";
@@ -116,14 +116,34 @@ export function readerPrompt({ personaId, model, text, shots, output, decisions,
 }
 
 // What prepare writes into its output directory; --force removes only these (and reads/).
-const OWNED = ["blocks.json", "page.txt", "manifest.json", "report.json", "report.md", "report.html", "prompts", "reads",
-  ...SHOTS.flatMap(([l]) => [`${l}-first-screen.png`, `${l}-full.png`])];
+// `.panel-owned.json` lists, relative to the run directory, every file prepare wrote plus the outputs it declared
+// (the 12 reads and the reports). --force deletes only listed files, never through a symlink.
+const OWNED_LIST = ".panel-owned.json";
+const lstat = (p) => { try { return lstatSync(p); } catch (e) { if (e.code === "ENOENT") return null; throw e; } };
+
+function clearOwned(out) {
+  const listFile = path.join(out, OWNED_LIST);
+  if (!lstat(listFile)?.isFile()) throw new Error(`${out} has no ${OWNED_LIST} (an older run or not a panel run); --force refuses. Use another --out`);
+  const files = JSON.parse(readFileSync(listFile, "utf8")).files;
+  if (!Array.isArray(files)) throw new Error(`${listFile} has no files list; --force refuses`);
+  // Check every path before deleting any: inside the run directory, no symlink on the way.
+  for (const rel of files) {
+    if (typeof rel !== "string" || path.isAbsolute(rel) || rel.split(/[\\/]/).includes("..")) throw new Error(`${listFile} lists ${JSON.stringify(rel)}, outside the run; --force refuses`);
+    for (let p = path.join(out, rel); p !== out; p = path.dirname(p)) if (lstat(p)?.isSymbolicLink()) throw new Error(`${p} is a symlink; --force refuses`);
+  }
+  for (const rel of files) { const p = path.join(out, rel); if (lstat(p)?.isFile()) unlinkSync(p); }
+  for (const d of ["prompts", "reads"]) { const p = path.join(out, d); if (lstat(p)?.isDirectory() && !readdirSync(p).length) rmdirSync(p); }
+  unlinkSync(listFile);
+}
 
 export async function prepare(target, out, { shots = true, force = false } = {}) {
-  if (existsSync(out) && readdirSync(out).length) {
+  const st = lstat(out);
+  if (st?.isSymbolicLink()) throw new Error(`${out} is a symlink; prepare refuses to write through it`);
+  if (st && readdirSync(out).length) {
     if (!force) throw new Error(`${out} is not empty; its old reads would mix with the new run. Use another --out, or --force to clear what prepare wrote there`);
-    for (const f of OWNED) rmSync(path.join(out, f), { recursive: true, force: true });
+    clearOwned(out);
   }
+  for (const d of ["prompts", "reads"]) if (lstat(path.join(out, d))?.isSymbolicLink()) throw new Error(`${path.join(out, d)} is a symlink; prepare refuses to write through it`);
   const isUrl = /^https?:/i.test(target);
   const html = isUrl ? await (await fetch(target)).text() : readFileSync(target, "utf8");
   mkdirSync(path.join(out, "prompts"), { recursive: true });
@@ -145,6 +165,9 @@ export async function prepare(target, out, { shots = true, force = false } = {})
   }
   const manifest = { runId, page: target, pageSha256: createHash("sha256").update(html).digest("hex"), createdAt: new Date().toISOString(), text: path.join(out, "page.txt"), blocks: path.join(out, "blocks.json"), screenshots: shotList, ...(shotError && { screenshotError: shotError }), reads };
   writeFileSync(path.join(out, "manifest.json"), JSON.stringify(manifest, null, 1));
+  const owned = ["blocks.json", "page.txt", "manifest.json", "report.json", "report.md", "report.html",
+    ...shotList.map((s) => path.relative(out, s.path)), ...reads.flatMap((r) => [path.relative(out, r.prompt), path.relative(out, r.output)])];
+  writeFileSync(path.join(out, OWNED_LIST), JSON.stringify({ files: owned }, null, 1));
   return manifest;
 }
 
@@ -217,7 +240,7 @@ const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&l
  * a strict majority of valid reads; optional review: at least `min` reads but no majority. Both ranked by agreement.
  * Incomplete: fewer than 3 model families among valid reads, or any read missing or invalid.
  */
-export function aggregate(blocks, reads, { min = 2 } = {}) {
+export function aggregate(blocks, reads, { min = 2, legacy = false } = {}) {
   const byKey = new Map(blocks.map((b) => [b.key, b]));
   const rejected = [], ignored = [], valid = [], spots = new Map();
   for (const { id, data, error } of reads) {
@@ -251,12 +274,13 @@ export function aggregate(blocks, reads, { min = 2 } = {}) {
   blocksOut.sort((a, b) => b.count - a.count || order.get(a.key) - order.get(b.key));
   const families = [...new Set(valid.map((v) => familyOf(v.model)))];
   const incomplete = [
+    ...(legacy ? [LEGACY] : []),
     ...(families.length < 3 ? [`${families.length} model famil${families.length === 1 ? "y" : "ies"}, 3 wanted`] : []),
     ...(rejected.length ? [`${rejected.length} of ${reads.length} reads missing or invalid`] : []),
   ];
   return {
-    min, reads: reads.length, families, incomplete,
-    valid: valid.map((v) => ({ id: v.id, persona: v.persona, model: v.model, family: familyOf(v.model), needsYouFirst: v.needsYouFirst })),
+    min, reads: reads.length, families, incomplete, legacy,
+    valid: valid.map((v) => ({ id: v.id, persona: v.persona, model: v.model, family: familyOf(v.model), needsYouFirst: v.needsYouFirst, ...(legacy && { freshness: "unverified" }) })),
     rejected, ignored,
     flagged: blocksOut.filter((f) => f.count * 2 > valid.length),
     optional: blocksOut.filter((f) => f.count * 2 <= valid.length),
@@ -267,10 +291,14 @@ const who = (f) => f.readers.map((r) => `${r.persona} (${r.model}${r.lowConfiden
 export const coverage = (res) => `${res.families.length} famil${res.families.length === 1 ? "y" : "ies"}: ${res.families.join(", ") || "none"}; ${res.incomplete.length ? `incomplete (${res.incomplete.join("; ")})` : "complete"}`;
 const SUGGEST = "Suggested wording (check it keeps the facts)";
 
+const LEGACY = "legacy run: answers not bound to this run (no runId)";
+const CARD = "Card content: not rewritten on the Page; send these findings to the card's builder.";
+
 function blockMarkdown(f) {
   const lines = [`### ${f.key}: ${f.count} readers`, "", `Flagged by: ${who(f)}`, ""];
   if (f.best) lines.push(`- Quote: "${f.best.quote}"`, `- Why: ${f.best.why}`, `- ${SUGGEST}: ${f.best.rewrite}`, ...(f.best.warnings.length ? [`- Check: ${f.best.warnings.join("; ")}`] : []), `- Example: ${f.best.example}`, `- From: ${f.best.by}`, "");
-  else lines.push(`- No suggested wording${f.locked ? " (card content)" : " passed the quote and label checks"}.`, "");
+  else if (!f.locked) lines.push("- No suggested wording passed the quote and label checks.", "");
+  if (f.locked) lines.push(`- ${CARD}`, "");
   for (const n of f.needs) lines.push(`- Missing information (${n.by}): ${n.needs} — on "${n.quote}"`);
   if (f.needs.length) lines.push("");
   if (f.rejectedRewrites.length) lines.push(`Rejected rewrites: ${f.rejectedRewrites.map((r) => `${r.by} (${r.problem})`).join("; ")}`, "");
@@ -278,7 +306,7 @@ function blockMarkdown(f) {
 }
 
 export function reportMarkdown(res) {
-  const lines = [`# Reader panel`, "", `Families covered: ${coverage(res)}.`, "",
+  const lines = [`# Reader panel`, "", ...(res.legacy ? [`**${LEGACY}**: freshness unverified for all ${res.valid.length} valid reads.`, ""] : []), `Families covered: ${coverage(res)}.`, "",
     `${res.flagged.length} block(s) flagged by a majority of ${res.valid.length} valid reads (${res.reads} launched); ${res.optional.length} more for optional review.`,
     "", "Rewrites are suggestions from the readers; nothing here checks that they keep the meaning.", "", "## Flagged", ""];
   for (const f of res.flagged) lines.push(...blockMarkdown(f));
@@ -294,7 +322,7 @@ export function reportMarkdown(res) {
 export function reportHtml(res) {
   const item = (f) => `<li atl-key="${esc(f.key.replace(/\//g, "-"))}"><strong>${esc(f.key)}</strong>: ${f.count} readers (${esc(who(f))})${f.best
     ? `<br>Hard to read: “${esc(f.best.quote)}”<br>${SUGGEST}: ${esc(f.best.rewrite)}${f.best.warnings.length ? `<br>Check: ${esc(f.best.warnings.join("; "))}` : ""}<br>Example: ${esc(f.best.example)}`
-    : `<br>No suggested wording${f.locked ? " (card content)" : ""}.`}${f.needs.map((n) => `<br>Missing information: ${esc(n.needs)}`).join("")}</li>`;
+    : f.locked ? "" : "<br>No suggested wording."}${f.locked ? `<br>${CARD}` : ""}${f.needs.map((n) => `<br>Missing information: ${esc(n.needs)}`).join("")}</li>`;
   return `<section atl-key="reader-panel"><details><summary>Reader panel: ${res.flagged.length} hard-to-read block(s), ${res.optional.length} optional, ${res.valid.length} of ${res.reads} reads; ${esc(coverage(res))}</summary>
 <ul>
 ${res.flagged.map(item).join("\n") || "<li>No block was flagged by a majority.</li>"}
@@ -317,13 +345,14 @@ export function aggregateDir(dir, opts) {
     const raw = readFileSync(output, "utf8").trim().replace(/^```(?:json)?\s*|\s*```$/g, "");
     let data;
     try { data = JSON.parse(raw); } catch (e) { return { id, error: `not JSON: ${e.message}` }; }
+    // A legacy manifest (no runId) can only compare file times, which a copy resets: such reads stay unverified.
     if (manifest.runId ? data?.runId !== manifest.runId : statSync(output).mtimeMs < made) return { id, error: `stale: from another run (runId ${JSON.stringify(data?.runId)}, manifest ${manifest.runId ?? "has none; file older than manifest"})` };
     if (data?.persona !== slot.persona) return { id, error: `persona ${JSON.stringify(data?.persona)} is not this slot's ${slot.persona}` };
     const allowed = [slot.model, ...(slot.fallbacks ?? [])];
     if (!allowed.includes(data?.model)) return { id, error: `model ${JSON.stringify(data?.model)} is not this slot's (${allowed.join(", ")})` };
     return { id, data };
   });
-  const res = aggregate(blocks, reads, opts);
+  const res = aggregate(blocks, reads, { ...opts, legacy: !manifest.runId });
   writeFileSync(path.join(dir, "report.json"), JSON.stringify(res, null, 1));
   writeFileSync(path.join(dir, "report.md"), reportMarkdown(res));
   writeFileSync(path.join(dir, "report.html"), reportHtml(res));

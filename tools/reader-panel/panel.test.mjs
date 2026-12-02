@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync, rmSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import os from "node:os";
 import path from "node:path";
@@ -250,4 +250,89 @@ test("aggregate: the report escapes reader text and names who flagged", () => {
   assert.match(html, /<details>/);
   assert.match(html, /thomas \(openai\/gpt-6\.2-sol\); tired-engineer \(anthropic\/claude-opus-5-5\)/);
   assert.doesNotMatch(html, /<\/?b[>&]/, "reader text is escaped");
+});
+
+// --- fix round 2 ---
+
+test("r2 fix 1: --force deletes only listed files and keeps the owner's files, even inside prompts/ and reads/", async () => {
+  const dir = tmp();
+  try {
+    const old = await finishRun(dir);
+    answer(old, "thomas--sol");
+    const run = path.join(dir, "run");
+    writeFileSync(path.join(run, "prompts", "notes.md"), "mine");
+    writeFileSync(path.join(run, "reads", "extra.json"), "mine");
+    const owned = JSON.parse(readFileSync(path.join(run, ".panel-owned.json"), "utf8")).files;
+    assert.ok(owned.includes("page.txt") && owned.includes(path.join("reads", "thomas--sol.json")) && !owned.includes("prompts"), "exact files, no folders");
+    await prepare(path.join(dir, "page.html"), run, { shots: false, force: true });
+    assert.equal(readFileSync(path.join(run, "prompts", "notes.md"), "utf8"), "mine");
+    assert.equal(readFileSync(path.join(run, "reads", "extra.json"), "utf8"), "mine");
+    assert.equal(existsSync(path.join(run, "reads", "thomas--sol.json")), false, "the listed old read is gone");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("r2 fix 1: prepare never writes or deletes through a symlink", async () => {
+  const dir = tmp();
+  try {
+    const page = path.join(dir, "page.html");
+    writeFileSync(page, PAGE);
+    mkdirSync(path.join(dir, "target"));
+    symlinkSync(path.join(dir, "target"), path.join(dir, "link"));
+    await assert.rejects(prepare(page, path.join(dir, "link"), { shots: false }), /is a symlink/);
+    assert.deepEqual(readdirSync(path.join(dir, "target")), [], "nothing written through the link");
+    await prepare(page, path.join(dir, "run"), { shots: false });
+    writeFileSync(path.join(dir, "outside.txt"), "keep");
+    rmSync(path.join(dir, "run", "page.txt"));
+    symlinkSync(path.join(dir, "outside.txt"), path.join(dir, "run", "page.txt"));
+    await assert.rejects(prepare(page, path.join(dir, "run"), { shots: false, force: true }), /is a symlink; --force refuses/);
+    assert.equal(readFileSync(path.join(dir, "outside.txt"), "utf8"), "keep");
+    assert.ok(existsSync(path.join(dir, "run", "blocks.json")), "a refused --force deletes nothing");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("r2 fix 1: --force refuses a directory without the owned-files list", async () => {
+  const dir = tmp();
+  try {
+    const m = await finishRun(dir);
+    const run = path.join(dir, "run");
+    rmSync(path.join(run, ".panel-owned.json"));
+    await assert.rejects(prepare(path.join(dir, "page.html"), run, { shots: false, force: true }), /no \.panel-owned\.json/);
+    assert.ok(existsSync(m.reads[0].prompt), "nothing deleted");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("r2 fix 2: a legacy run (no runId) keeps its reads but marks them unverified and the panel incomplete", async () => {
+  const dir = tmp();
+  try {
+    const m = await finishRun(dir);
+    const run = path.join(dir, "run"), mf = path.join(run, "manifest.json");
+    const legacy = JSON.parse(readFileSync(mf, "utf8"));
+    delete legacy.runId;
+    writeFileSync(mf, JSON.stringify(legacy));
+    for (const r of m.reads) answer(m, r.id, { runId: undefined, model: r.id.endsWith("--third") ? "openai/gpt-6-luna" : r.model });
+    const res = aggregateDir(run);
+    assert.equal(res.valid.length, 12, "copied reads still count");
+    assert.ok(res.valid.every((v) => v.freshness === "unverified"));
+    assert.ok(res.incomplete.includes("legacy run: answers not bound to this run (no runId)"));
+    assert.match(readFileSync(path.join(run, "report.md"), "utf8").split("\n").slice(0, 4).join("\n"), /legacy run: answers not bound to this run \(no runId\)/);
+    assert.match(readFileSync(path.join(run, "report.html"), "utf8"), /<summary>[^<]*incomplete \(legacy run/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("r2 fix 3: the report sends card findings to the card's builder instead of rewriting them", () => {
+  const card = { key: "plan/change", quote: "Rebase #131 onto master at 86a39ed.", why: "?", rewrite: "Bring #131 up to date with master at 86a39ed.", example: "e" };
+  const res = aggregate(blocks, [read("a--sol", { confusing: [card, spot()] }), read("b--sol", { confusing: [card, spot()] })]);
+  const say = "Card content: not rewritten on the Page; send these findings to the card's builder.";
+  const md = reportMarkdown(res), html = reportHtml(res);
+  assert.ok(md.split("### plan/change")[1].split("###")[0].includes(say));
+  assert.ok(!md.split("### design/q-places")[1].split("###")[0].includes(say), "only card blocks say it");
+  assert.ok(html.includes(say.replace("'", "'")));
+});
+
+test("r2 fixes 3-4: the README routes card findings to the builder and says the number check only warns", () => {
+  const readme = readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "README.md"), "utf8").replace(/\s+/g, " ");
+  assert.match(readme, /Card blocks \(plan and result loop cards\) are not rewritten on the Page: send their findings to the card's builder/);
+  assert.match(readme, /send findings on a card to that card's builder instead of editing it/);
+  assert.doesNotMatch(readme, /rewrite is rejected although its wording is fine/);
+  assert.match(readme, /The number check only warns/);
 });

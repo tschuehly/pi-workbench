@@ -53,8 +53,10 @@ rewrite keeps the meaning, so the report calls each one suggested wording to che
    `report.json`, and prints the flagged and optional Keys and the families covered. A read is rejected whole and
    listed when it breaks the answer schema, comes from another run (`runId`), or names a persona or model that is
    not its slot's (slot model or a listed fallback).
-4. Rewrite each flagged block on the Page before Thomas reads it, using the best rewrite or your own better
-   wording; keep facts, option labels and Keys. Re-run the panel when you changed a Decision's text.
+4. Rewrite each flagged block on the Page before Thomas reads it, using the suggested wording or your own better
+   wording; keep facts, option labels and Keys. Re-run the panel when you changed a Decision's text. Card blocks
+   (plan and result loop cards) are not rewritten on the Page: send their findings to the card's builder, who
+   changes the card. The report says this at each card block.
 
 ## For the morning skill
 
@@ -65,8 +67,9 @@ Paste after the step that writes the morning Page and before the step that links
 
 Before linking the Page, run the reader panel on it (`tools/reader-panel/README.md` in pi-workbench, "Run the
 panel"): `prepare` the served URL into `~/.pi-workbench/scratch/<workstream-id>/reader-panel/<date>/`, launch the
-12 reads from its `manifest.json` as background Subagents, then `aggregate`. Rewrite every flagged block in the
-Page with the report's simpler wording and example (wording only: keep numbers, option labels and Keys), and paste
+12 reads from its `manifest.json` as background Subagents, then `aggregate`. Rewrite every flagged block outside
+the loop cards with the report's simpler wording and example (wording only: keep numbers, option labels and Keys);
+send findings on a card to that card's builder instead of editing it. Paste
 `report.html` as the Page's last section. When the panel cannot run (no models, no browser), say so in the
 Chat message that links the Page.
 ```
@@ -76,5 +79,8 @@ Chat message that links the Page.
 `node --test tools/reader-panel/panel.test.mjs`
 
 Known limits: text comes from a tag scan of the HTML source, not a rendered DOM, so text a script renders later is
-missing and CSS-hidden text counts as visible; spelled-out numbers ("two" for "2") fail the number check, so such a
-rewrite is rejected although its wording is fine.
+missing and CSS-hidden text counts as visible. The number check only warns: spelling out a number ("two" for "2")
+gets a warning beside the rewrite, not a rejection, and a changed fact without a number gets no warning at all.
+`prepare --force` deletes only the files listed in the run's `.panel-owned.json`, refuses symlinks, and refuses a run
+directory without that list. A run whose manifest has no `runId` (older runs) is reported as a legacy run with
+unverified freshness and marked incomplete.
