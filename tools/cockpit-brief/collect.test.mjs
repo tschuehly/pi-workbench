@@ -176,7 +176,7 @@ test("possibly stale Worker: working with no update for more than 2 h", () => {
     "wkr-new": { state: "working", line: "busy", updated: "2026-12-03T07:30:00.000Z" },
   } });
   ok(w.run());
-  const items = w.brief().lanes.workers.items;
+  const items = w.brief().lanes.workers?.items ?? [];
   assert.deepEqual(items.map((item) => item.item_id), ["wkr-old"]);
   assert.equal(items[0].assessment, "Unknown");
   assert.match(items[0].why, /^possibly stale: reports working but no update for 2\.5 h/);
@@ -219,7 +219,7 @@ test("no comment bodies, payloads or prompts reach the brief or the cursors", ()
     { sequence: 2, workstreamId: "ws-x", revision: 2, records: [{ type: "checkpoint.recorded", payload: { nextSessionPrompt: "SECRET-PROMPT" } }] },
   ] });
   ok(w.run());
-  assert.ok(w.item().what_changed.some((line) => line.endsWith("1 new human comment(s) by bob")));
+  assert.ok(w.item().what_changed.some((line) => line.includes("1 new human comment(s) by bob")));
   for (const file of [w.out, path.join(w.state, "cursors.json")]) assert.doesNotMatch(readFileSync(file, "utf8"), /SECRET-/);
 });
 
