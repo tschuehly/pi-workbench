@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { modelFamily } from "../../packages/pi-execution-adapter/src/model-family.js";
-import { derive, publicState } from "../../extensions/atelier/kernel/atelier.js";
+import { derive } from "../../extensions/atelier/kernel/atelier.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const PERSONAS = ["tired-engineer", "adhd-engineer", "context-switcher", "thomas"];
@@ -138,12 +138,14 @@ export function applyAnswers(blocks, eventsText) {
     throw new Error(`no answer in the events file is to one of this page's Decisions (matched by id and options; ${decides.length} answers in it); pass the page's own .events.jsonl`);
   const byKey = new Map(blocks.map((b) => [b.key, b]));
   const declared = [...decisions.values()].map((b) => ({ id: b.key, key: b.key, declared: true, options: b.decide.options.map((label) => ({ label, recommended: label === b.decide.rec })) }));
-  const st = publicState(derive(entries, (k) => byKey.get(k)?.ver ?? null, declared));
+  const st = derive(entries, (k) => byKey.get(k)?.ver ?? null, declared);
   let n = 0;
   for (const d of st.decisions) {
-    const b = decisions.get(d.id);
-    if (!b || !d.declared || d.state !== "done" || !same(d.options, b.decide.options) || !(d.custom || b.decide.options.includes(d.answer))) continue;
-    b.answered = d.custom ? { custom: true, option: d.answer } : { option: d.answer };
+    const b = decisions.get(d.id), e = d.answer; // e: the decide event derive() chose as the current answer
+    // The options must be the ones the owner saw when answering (carried on that event), not the page's: an answer
+    // event without options, or with other options, does not answer the page's Decision.
+    if (!b || !d.declared || d.state !== "done" || !e || !same(pipe(e.options), b.decide.options) || !(e.custom || b.decide.options.includes(e.option))) continue;
+    b.answered = e.custom ? { custom: true, option: e.option } : { option: e.option };
     n += 1;
   }
   return n;

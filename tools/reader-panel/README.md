@@ -35,7 +35,8 @@ rewrite keeps the meaning, so the report calls each one suggested wording to che
    Decisions the owner already answered: each answered Decision gets an `Answered: <option>` line, decided by
    Atelier's own reducer (undo, a newer `atl-ver`, replaced questions). Readers receive every answer in full, custom (own) answers
    included, as the screenshots show them anyway. Only the Page's declared Decisions are marked, matched by id and
-   options; an agent's question on the same Key is not. The log is only read, never written or copied, and `prepare`
+   options; an agent's question on the same Key is not. The options are those carried on the answer itself: an
+   answer given to other options, or recorded without its options, does not count as answered. The log is only read, never written or copied, and `prepare`
    refuses a log with no answer to one of the Page's Decisions by id and options.
 
    It writes `page.txt` (visible text, one `[atl-key]` section per Key), `blocks.json`, phone and desktop

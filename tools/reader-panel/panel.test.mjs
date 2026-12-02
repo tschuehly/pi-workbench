@@ -471,3 +471,22 @@ test("r5 fix 4: an agent's question on the same Key does not answer the page's d
     assert.doesNotMatch(text, /\[design\/q-b\][^\n]*\nAnswered/, "same id but other options: not the declared Yes|No Decision");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+// --- fix round 6 ---
+
+test("r6: an answer counts only when its own event carried the page's options, custom answers included", async () => {
+  const dir = tmp();
+  try {
+    const log = [
+      ev(1, { type: "decide", decision: "design/q-a", key: "design/q-a", option: "Yes", options: "Yes|No" }),
+      ev(2, { type: "decide", decision: "design/q-b", key: "design/q-b", option: "Yes", options: "Yes|Later" }),
+      ev(3, { type: "decide", decision: "design/q-c", key: "design/q-c", option: "after lunch", custom: true, options: "Yes|Later" }),
+      ev(4, { type: "decide", decision: "design/q-d", key: "design/q-d", option: "No" }),
+    ].join("\n") + "\n";
+    const text = await prepAnswers(dir, ANSWER_PAGE, log);
+    assert.match(text, /\[design\/q-a\][^\n]*\nAnswered: Yes/);
+    assert.doesNotMatch(text, /\[design\/q-b\][^\n]*\nAnswered/, "answered to Yes|Later, not the page's Yes|No");
+    assert.doesNotMatch(text, /\[design\/q-c\][^\n]*\nAnswered/, "a custom answer to other options");
+    assert.doesNotMatch(text, /\[design\/q-d\][^\n]*\nAnswered/, "an answer without options");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
