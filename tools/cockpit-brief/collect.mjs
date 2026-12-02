@@ -215,14 +215,15 @@ function readCards(entry, baseDir) {
         if (!fstatSync(fd).isFile()) throw new SourceError("read-failed");
         card = JSON.parse(readFileSync(fd, "utf8"));
       } finally { closeSync(fd); }
+      // As loop-cards refuses a symlinked snapshot entry (lstat): the snapshot must be the file it wrote, not a link.
+      // Inside this handler, so a snapshot that vanishes after the read makes only this item Unknown.
+      if (isObject(card) && Object.hasOwn(card, "schema") && lstatSync(file).isSymbolicLink()) { cards[`${kind}NotRegular`] = true; continue; }
     } catch (cause) {
       cards[`${kind}Error`] = true;
       cards.errors.push(`${entry.item_id} ${kind}: ${cause instanceof SourceError ? cause.category : fileCategory(cause)}`);
       continue;
     }
     if (isObject(card) && Object.hasOwn(card, "schema")) {
-      // As loop-cards refuses a symlinked snapshot entry (lstat): the snapshot must be the file it wrote, not a link.
-      if (lstatSync(file).isSymbolicLink()) { cards[`${kind}NotRegular`] = true; continue; }
       card = unwrapSnapshot(card, kind, ref);
       if (card === null) { cards[`${kind}Mismatch`] = true; continue; }
     }

@@ -643,6 +643,35 @@ test("round 5: like loop-cards, a snapshot that is a symlink is refused, and a c
   assert.match(w.item().why, /Plan card unreadable/);
 });
 
+test("round 6: a snapshot that vanishes between its read and its type check makes only its own item Unknown", async () => {
+  const { collect } = await import(COLLECT);
+  const fs = (await import("node:fs")).default;
+  const { syncBuiltinESMExports } = await import("node:module");
+  const w = world({ gh: { "o/r#1": pr(), "o/r#2": pr() } });
+  const dir = path.join(w.root, "snapshots");
+  snapshot(plan, dir);
+  const vanishing = path.join(dir, `${offerRef(plan)}.json`);
+  writeFileSync(w.enroll, JSON.stringify([
+    { repo: "o/r", number: 1, item_id: "item-1", lane: "embabel", plan_ref: "plan.json", result_ref: "result.json" },
+    { repo: "o/r", number: 2, item_id: "item-2", lane: "embabel", plan_ref: vanishing, result_ref: "result.json" },
+  ]));
+  // The read succeeds; the snapshot is gone by the time its type is checked.
+  const realLstat = fs.lstatSync;
+  fs.lstatSync = (file, ...rest) => {
+    if (file === vanishing) throw Object.assign(new Error(`ENOENT: no such file or directory, lstat '${file}'`), { code: "ENOENT" });
+    return realLstat(file, ...rest);
+  };
+  syncBuiltinESMExports();
+  try { collect({ fixture: w.fixture, out: w.out, state: w.state, enroll: w.enroll, now: NOW }); } finally {
+    fs.lstatSync = realLstat;
+    syncBuiltinESMExports();
+  }
+  assert.equal(w.item().assessment, "Ready for judgment when checked");
+  assert.equal(w.item("embabel", "item-2").assessment, "Unknown when checked");
+  assert.match(w.item("embabel", "item-2").why, /Plan card unreadable/);
+  assert.match(w.brief().coverage.cards.error, /item-2 plan: not-found/);
+});
+
 test("enrollment is validated at the boundary", () => {
   const w = world({ enroll: [{ repo: "o/r; rm -rf ~", number: 1, item_id: "x", lane: "l" }] });
   const run = w.run();
