@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import * as loopCards from "./loop-cards.mjs";
 import { artifactRef, checkArtifacts, CHOICES, offerRef, renderPlan, renderResult, snapshot, validatePlan, validateResult } from "./loop-cards.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -34,7 +35,7 @@ const result = (p = plan) => ({
   what_changed: "The guide shows the owner lookup first.",
   verified: [
     { id: "blind-names", status: "fail", observed: "Run 2 named nobody.", artifact_refs: ["https://example.test/runs/2"], produced_by: { kind: "ci", url: "https://example.test/actions/2" } },
-    { id: "fresh-starts", status: "missing", observed: "All three runs shared one database.", artifact_refs: [] },
+    { id: "fresh-starts", status: "missing", observed: "All three runs shared one database.", artifact_refs: [], produced_by: { kind: "self-reported" } },
   ],
   risk: "Nothing proves it works for a first-time user.",
   not_done: ["Three independent starts"],
@@ -160,7 +161,7 @@ test("renderers are deterministic, keyed, versioned, and show every row in plan 
 
 test("a result with every promised evidence missing is valid and renders as a held Result with its reasons", () => {
   const r = result();
-  r.verified = plan.evidence.map((ev) => ({ id: ev.id, status: "missing", observed: `No run for ${ev.id}: the VM quota was spent.`, artifact_refs: [] }));
+  r.verified = plan.evidence.map((ev) => ({ id: ev.id, status: "missing", observed: `No run for ${ev.id}: the VM quota was spent.`, artifact_refs: [], produced_by: { kind: "self-reported" } }));
   assert.deepEqual(validateResult(r, plan), []);
   const html = renderResult(r, plan);
   assert.match(html, /Held: 2 of 2 promised evidence missing\./);
@@ -262,13 +263,60 @@ test("the CLI prints the card, snapshots it, and refuses an invalid one", () => 
   assert.equal(bad.status, 1);
   assert.equal(bad.stdout, "");
   assert.match(bad.stderr, /exceeds the plan's round_limit/);
-  writeFileSync(path.join(dir, "shot.png"), "v1");
+});
+
+test("review 1: the CLI checks local proof bytes by default and --snapshot-dir keeps the hashed bytes", () => {
+  const dir = scratch(), planFile = path.join(dir, "plan.json"), resultFile = path.join(dir, "result.json"), snap = path.join(dir, "snap");
+  const cli = path.join(here, "loop-cards-cli.mjs"), shot = path.join(dir, "shot.png");
+  writeFileSync(shot, "v1");
   const ref = execFileSync(process.execPath, [cli, "ref", "shot.png"], { cwd: dir, encoding: "utf8" }).trim();
-  assert.equal(ref, artifactRef(path.join(dir, "shot.png"), "shot.png"));
-  const withShot = result(); withShot.verified[0].artifact_refs = [ref];
-  writeFileSync(resultFile, JSON.stringify(withShot));
-  writeFileSync(path.join(dir, "shot.png"), "v2");
-  const stale = spawnSync(process.execPath, [cli, "render", "result", resultFile, "--plan", planFile, "--artifact-dir", dir], { encoding: "utf8" });
-  assert.equal(stale.status, 1);
+  assert.equal(ref, artifactRef(shot, "shot.png"));
+  const r = allPass(); r.verified[0].artifact_refs = [ref];
+  writeFileSync(planFile, JSON.stringify(plan)); writeFileSync(resultFile, JSON.stringify(r));
+  const ok = spawnSync(process.execPath, [cli, "render", "result", resultFile, "--plan", planFile, "--snapshot-dir", snap], { encoding: "utf8" });
+  assert.equal(ok.status, 0, ok.stderr);
+  const copy = path.join(snap, `${ref.split("#sha256=")[1]}.png`);
+  assert.equal(readFileSync(copy, "utf8"), "v1", "the approved proof's bytes are kept beside the card snapshot");
+  writeFileSync(shot, "v2"); // the reviewer's scenario: the proof is replaced, rendered with no --artifact-dir
+  const stale = spawnSync(process.execPath, [cli, "render", "result", resultFile, "--plan", planFile], { encoding: "utf8" });
+  assert.notEqual(stale.status, 0);
+  assert.equal(stale.stdout, "");
   assert.match(stale.stderr, /shot\.png#sha256=.* changed/);
+  assert.equal(readFileSync(copy, "utf8"), "v1", "the kept copy survives the replacement");
+  const elsewhere = scratch(); writeFileSync(path.join(elsewhere, "shot.png"), "v1");
+  assert.equal(spawnSync(process.execPath, [cli, "render", "result", resultFile, "--plan", planFile, "--artifact-dir", elsewhere]).status, 0, "--artifact-dir overrides the card's folder");
+});
+
+test("review 2: reordering verified rows, which the renderer does not show, keeps offerRef", () => {
+  const r = result(), swapped = { ...result(), verified: [...result().verified].reverse() };
+  assert.equal(renderResult(swapped, plan).replace(/atl-ver="[0-9a-f]+"/, ""), renderResult(r, plan).replace(/atl-ver="[0-9a-f]+"/, ""));
+  assert.equal(offerRef(swapped), offerRef(r));
+});
+
+test("review 3: askFor binds the Decision to the card's own Key and offers exactly its choices", () => {
+  const ask = loopCards.askFor(plan);
+  assert.equal(ask.key, "plan-luna-owner-lookup");
+  assert.equal(ask.material, ask.key);
+  assert.match(renderPlan(plan), new RegExp(`atl-key="${ask.key}" atl-ver="${offerRef(plan)}"`));
+  assert.deepEqual(ask.options, CHOICES.plan.map((c) => ({ label: c.label, consequence: c.meaning })));
+  const nested = loopCards.askFor(result(), "worker-luna");
+  assert.equal(nested.key, "worker-luna/result-luna-owner-lookup");
+  assert.equal(nested.material, nested.key);
+  assert.deepEqual(nested.options.map((o) => o.label), CHOICES.result.map((c) => c.label));
+  assert.ok(nested.id && nested.question, "id and question are set");
+});
+
+test("review 4: a missing row also needs produced_by", () => {
+  const r = result(); delete r.verified[1].produced_by;
+  assert.match(errors(r), /verified\[1\]\.produced_by\.kind must be ci, vm-clean or self-reported/);
+});
+
+test("review 5: a snapshot write interrupted midway leaves nothing that blocks the next one", () => {
+  const dir = scratch(), file = path.join(dir, `${offerRef(plan)}.json`);
+  // A file-size limit kills (or fails) the writer partway through the ~2 KB payload: an interrupted write.
+  const child = spawnSync("/bin/sh", ["-c", `ulimit -f 1; exec "${process.execPath}" --input-type=module -e 'import { snapshot } from ${JSON.stringify(path.join(here, "loop-cards.mjs"))}; snapshot(JSON.parse(process.argv[1]), process.argv[2]);' '${JSON.stringify(plan).replace(/'/g, "'\\''")}' '${dir}'`], { encoding: "utf8" });
+  assert.notEqual(child.status, 0, "the interrupted writer did not finish");
+  writeFileSync(path.join(dir, `${offerRef(plan)}.json.12345.leftover.tmp`), "{\"sch"); // and a stray partial temp file
+  assert.equal(snapshot(plan, dir), file);
+  assert.equal(createHash("sha256").update(readFileSync(file)).digest("hex"), offerRef(plan));
 });

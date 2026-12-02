@@ -2,8 +2,8 @@
 // promises; a Result card returns that evidence row by row. Approving either records Thomas's judgment only: it never
 // grants a merge, deploy, send or spend. Validation checks shape and coverage, not truth: a linked run can still test
 // the wrong behaviour. offerRef goes into `atl-ver`, so a changed card cannot inherit an earlier answer.
-import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { closeSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
 import path from "node:path";
 
 export const SCHEMA = "loop-card/1";
@@ -40,7 +40,10 @@ const ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/; // safe inside an atl-key address and
 
 export const kindOf = (card) => (card && Object.hasOwn(card, "verified") ? "result" : "plan");
 /** A plan with its frozen defaults filled in, so an omitted default and an explicit one are the same offer. */
-const normalize = (card) => (kindOf(card) === "plan" ? { ...card, round_limit: card.round_limit ?? DEFAULT_ROUND_LIMIT } : card);
+/** A result's rows by id: their order is not shown (the renderer uses plan order), so it is not part of the offer. */
+const byId = (a, b) => (String(a?.id) < String(b?.id) ? -1 : String(a?.id) > String(b?.id) ? 1 : 0);
+const normalize = (card) => kindOf(card) === "plan" ? { ...card, round_limit: card.round_limit ?? DEFAULT_ROUND_LIMIT }
+  : Array.isArray(card.verified) ? { ...card, verified: [...card.verified].sort(byId) } : card;
 
 const canonical = (value) => Array.isArray(value) ? `[${value.map(canonical).join(",")}]`
   : value && typeof value === "object"
@@ -64,18 +67,31 @@ const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 /** A local artifact's ref: `href` (default: the path as given) plus `#sha256=` of the file's bytes. */
 export const artifactRef = (file, href = file) => `${href}#sha256=${sha256(readFileSync(file))}`;
 
+/** Each local `#sha256=` ref of a result with the file it names under `baseDir`. */
+const localArtifacts = (result, baseDir) => (result.verified ?? []).flatMap((row) => row.artifact_refs ?? [])
+  .map((ref) => ({ ref, hash: !remote(ref) && ref.match(HASHED)?.[1] }))
+  .filter((a) => a.hash).map((a) => ({ ...a, file: path.resolve(baseDir, decodeURI(a.ref.replace(/[?#].*$/, ""))) }));
+
 /** Errors for local artifact refs whose file under `baseDir` is gone or no longer has the hashed bytes. */
 export function checkArtifacts(result, baseDir) {
   const e = [];
-  for (const ref of (result.verified ?? []).flatMap((row) => row.artifact_refs ?? [])) {
-    const hash = !remote(ref) && ref.match(HASHED)?.[1];
-    if (!hash) continue;
-    const file = path.resolve(baseDir, decodeURI(ref.replace(/[?#].*$/, "")));
+  for (const { ref, hash, file } of localArtifacts(result, baseDir)) {
     let bytes;
     try { bytes = readFileSync(file); } catch { e.push(`artifact ${ref} is not readable at ${file}`); continue; }
     if (sha256(bytes) !== hash) e.push(`artifact ${ref} changed: its bytes no longer match the sha256 in the ref`);
   }
   return e;
+}
+
+/** Keep each local artifact's hashed bytes as `<dir>/<sha256><ext>`, so an approved offer keeps its proof when the
+ *  original file is replaced. Throws when a file no longer has its hashed bytes. */
+export function snapshotArtifacts(result, baseDir, dir) {
+  return localArtifacts(result, baseDir).map(({ ref, hash, file }) => {
+    const bytes = readFileSync(file);
+    if (sha256(bytes) !== hash) throw new Error(`artifact ${ref} changed: its bytes no longer match the sha256 in the ref`);
+    const ext = path.extname(file);
+    return publish(path.join(dir, `${hash}${/^\.[A-Za-z0-9]{1,16}$/.test(ext) ? ext : ""}`), bytes);
+  });
 }
 
 const text = (v) => typeof v === "string" && v.trim() !== "";
@@ -151,13 +167,12 @@ export function validateResult(result, approvedPlan) {
     seen.add(row.id);
     if (!STATUSES.includes(row.status)) e.push(`${w}.status must be pass, fail or missing`);
     if (!text(row.observed)) e.push(row.status === "missing" ? `${w} is missing and needs a reason in observed` : `${w}.observed is required`);
+    // Every row says who produced it, a missing one too (who found the proof missing).
     const by = row.produced_by;
-    if (row.status !== "missing" || by !== undefined) {
-      if (!by || !Object.hasOwn(PRODUCERS, by.kind)) e.push(`${w}.produced_by.kind must be ci, vm-clean or self-reported`);
-      else if (fields(e, by, ["kind", PRODUCERS[by.kind]].filter(Boolean), `${w}.produced_by`)) {
-        if (by.kind === "ci" && !(safeLink(by.url) && remote(by.url))) e.push(`${w}.produced_by ci needs the run's http(s) url`);
-        if (by.kind === "vm-clean" && !text(by.revision)) e.push(`${w}.produced_by vm-clean needs the revision it ran on`);
-      }
+    if (!by || !Object.hasOwn(PRODUCERS, by.kind)) e.push(`${w}.produced_by.kind must be ci, vm-clean or self-reported`);
+    else if (fields(e, by, ["kind", PRODUCERS[by.kind]].filter(Boolean), `${w}.produced_by`)) {
+      if (by.kind === "ci" && !(safeLink(by.url) && remote(by.url))) e.push(`${w}.produced_by ci needs the run's http(s) url`);
+      if (by.kind === "vm-clean" && !text(by.revision)) e.push(`${w}.produced_by vm-clean needs the revision it ran on`);
     }
     if (!Array.isArray(row.artifact_refs)) { e.push(`${w}.artifact_refs must be a list`); return; }
     if (row.status !== "missing" && row.artifact_refs.length === 0) e.push(`${w} is ${row.status} and needs at least one artifact ref`);
@@ -171,16 +186,35 @@ export function validateResult(result, approvedPlan) {
 }
 
 /** Write the card's offer to `<dir>/<offerRef>.json`: exactly the hashed bytes. Refuses different bytes under that name. */
-export function snapshot(card, dir) {
-  const file = path.join(dir, `${offerRef(card)}.json`), body = payload(card);
-  mkdirSync(dir, { recursive: true });
+export const snapshot = (card, dir) => publish(path.join(dir, `${offerRef(card)}.json`), payload(card));
+
+/** Write `bytes` to a uniquely named temp file beside `file`, fsync it, then link it to `file`: the name appears whole
+ *  or not at all, and an existing file is never replaced (EEXIST). An interrupted write leaves only a stray temp file. */
+function publish(file, bytes) {
+  const data = Buffer.from(bytes), tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
+  mkdirSync(path.dirname(file), { recursive: true });
   try {
-    writeFileSync(file, body, { flag: "wx", mode: 0o444 });
-  } catch (error) {
-    if (error.code !== "EEXIST") throw error;
-    if (readFileSync(file, "utf8") !== body) throw new Error(`refusing to overwrite ${file}: it holds different content under the same offerRef`);
+    const fd = openSync(tmp, "wx", 0o444);
+    try {
+      for (let done = 0; done < data.length;) done += writeSync(fd, data, done); // a short write is not an error
+      fsyncSync(fd);
+    } finally { closeSync(fd); }
+    try { linkSync(tmp, file); } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      if (!readFileSync(file).equals(data)) throw new Error(`refusing to overwrite ${file}: it holds different content under the same name`);
+    }
+  } finally {
+    try { unlinkSync(tmp); } catch {}
   }
   return file;
+}
+
+/** The Atelier `ask` for a card: `key` and `material` are the card's own Key address (prefix the Key it sits in), so
+ *  Atelier binds the answer to the card's `atl-ver`; the options are exactly the card's choices. */
+export function askFor(card, parentKey = "") {
+  const kind = kindOf(card), key = `${parentKey ? `${parentKey}/` : ""}${kind}-${card.item_id}`;
+  const question = kind === "plan" ? "Approve this plan and the evidence it promises?" : "Is this result ready, judged on the evidence shown?";
+  return { id: key, key, material: key, question, options: CHOICES[kind].map((c) => ({ label: c.label, consequence: c.meaning })) };
 }
 
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
