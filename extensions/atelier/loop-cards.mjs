@@ -84,15 +84,19 @@ export function checkArtifacts(result, baseDir) {
 }
 
 /** Keep each local artifact's hashed bytes as `<dir>/<sha256><ext>`, so an approved offer keeps its proof when the
- *  original file is replaced. Returns `{ref, file, href}` per artifact, `href` being the link to the copy (pass it to
- *  renderResult). Throws when a file no longer has its hashed bytes. */
-export function snapshotArtifacts(result, baseDir, dir) {
-  return localArtifacts(result, baseDir).map(({ ref, hash, file }) => {
-    const bytes = readFileSync(file);
-    if (sha256(bytes) !== hash) throw new Error(`artifact ${ref} changed: its bytes no longer match the sha256 in the ref`);
+ *  original file is replaced. Returns `{ref, file, href}` per artifact, `href` being the copy's URL relative to the
+ *  Page's folder `pageDir` (pass it to renderResult). Throws, before writing anything, when `dir` is not inside
+ *  `pageDir` (the Atelier host serves nothing outside it) or when a file no longer has its hashed bytes. */
+export function snapshotArtifacts(result, baseDir, dir, pageDir) {
+  const inPage = path.relative(path.resolve(pageDir), path.resolve(dir));
+  if (inPage === ".." || inPage.startsWith(`..${path.sep}`) || path.isAbsolute(inPage)) throw new Error(`snapshot dir ${dir} is not inside --page-dir ${pageDir}: the Page could not open its kept copies`);
+  const kept = localArtifacts(result, baseDir).map((a) => ({ ...a, bytes: readFileSync(a.file) }));
+  for (const { ref, hash, bytes } of kept) if (sha256(bytes) !== hash) throw new Error(`artifact ${ref} changed: its bytes no longer match the sha256 in the ref`);
+  return kept.map(({ ref, hash, file, bytes }) => {
     const ext = path.extname(file);
     const copy = publish(path.join(dir, `${hash}${/^\.[A-Za-z0-9]{1,16}$/.test(ext) ? ext : ""}`), bytes);
-    return { ref, file: copy, href: `${encodeURI(copy.split(path.sep).join("/"))}#sha256=${hash}` };
+    const href = path.relative(path.resolve(pageDir), path.resolve(copy)).split(path.sep).map(encodeURIComponent).join("/");
+    return { ref, file: copy, href: `${href}#sha256=${hash}` };
   });
 }
 

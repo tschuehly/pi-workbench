@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { after } from "node:test";
@@ -11,7 +13,21 @@ import { artifactRef, checkArtifacts, CHOICES, offerRef, renderPlan, renderResul
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const roots = [];
-after(() => { for (const root of roots) rmSync(root, { recursive: true, force: true }); });
+const servers = [];
+after(() => {
+  for (const s of servers) { s.closeAllConnections(); s.close(); }
+  for (const root of roots) rmSync(root, { recursive: true, force: true });
+});
+/** A static HTTP server rooted at `root`, like the Atelier host serving a Page's folder: nothing outside it. */
+async function serve(root) {
+  const server = createServer((req, res) => {
+    const file = path.join(root, decodeURIComponent(new URL(req.url, "http://x").pathname));
+    try { if (!file.startsWith(root + path.sep)) throw new Error("outside"); res.end(readFileSync(file)); } catch { res.writeHead(404).end(); }
+  });
+  servers.push(server);
+  server.listen(0, "127.0.0.1"); await once(server, "listening");
+  return `http://127.0.0.1:${server.address().port}/`;
+}
 const scratch = () => { const root = mkdtempSync(path.join(process.env.PI_TMP ?? tmpdir(), "loop-cards-")); roots.push(root); return root; };
 const clone = (v) => structuredClone(v);
 
@@ -257,7 +273,7 @@ test("the CLI prints the card, snapshots it, and refuses an invalid one", () => 
   const dir = scratch(), planFile = path.join(dir, "plan.json"), resultFile = path.join(dir, "result.json");
   writeFileSync(planFile, JSON.stringify(plan)); writeFileSync(resultFile, JSON.stringify(result()));
   const cli = path.join(here, "loop-cards-cli.mjs");
-  const out = execFileSync(process.execPath, [cli, "render", "result", resultFile, "--plan", planFile, "--snapshot-dir", path.join(dir, "snap")], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  const out = execFileSync(process.execPath, [cli, "render", "result", resultFile, "--plan", planFile, "--snapshot-dir", path.join(dir, "snap"), "--page-dir", dir], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
   assert.equal(out, `${renderResult(result(), plan)}\n`);
   assert.equal(readFileSync(path.join(dir, "snap", `${offerRef(result())}.json`), "utf8").length > 0, true);
   writeFileSync(resultFile, JSON.stringify({ ...result(), round: 9 }));
@@ -275,7 +291,7 @@ test("review 1: the CLI checks local proof bytes by default and --snapshot-dir k
   assert.equal(ref, artifactRef(shot, "shot.png"));
   const r = allPass(); r.verified[0].artifact_refs = [ref];
   writeFileSync(planFile, JSON.stringify(plan)); writeFileSync(resultFile, JSON.stringify(r));
-  const ok = spawnSync(process.execPath, [cli, "render", "result", resultFile, "--plan", planFile, "--snapshot-dir", snap], { encoding: "utf8" });
+  const ok = spawnSync(process.execPath, [cli, "render", "result", resultFile, "--plan", planFile, "--snapshot-dir", snap, "--page-dir", dir], { encoding: "utf8" });
   assert.equal(ok.status, 0, ok.stderr);
   const copy = path.join(snap, `${ref.split("#sha256=")[1]}.png`);
   assert.equal(readFileSync(copy, "utf8"), "v1", "the approved proof's bytes are kept beside the card snapshot");
@@ -308,21 +324,33 @@ test("review 3: askFor binds the Decision to the card's own Key and offers exact
   assert.ok(nested.id && nested.question, "id and question are set");
 });
 
-test("re-review 1: with --snapshot-dir the card links its proof to the kept copy, which keeps the v1 bytes", () => {
-  const dir = scratch(), planFile = path.join(dir, "plan.json"), resultFile = path.join(dir, "result.json"), snap = path.join(dir, "snap");
-  const cli = path.join(here, "loop-cards-cli.mjs"), shot = path.join(dir, "shot.png");
+test("re-review 1/3: the card's proof link, opened over HTTP from the Page, serves the kept v1 copy", async () => {
+  const pageDir = scratch(), work = scratch(), snap = path.join(pageDir, "snapshots");
+  const planFile = path.join(work, "plan.json"), resultFile = path.join(work, "result.json"), shot = path.join(work, "shot.png");
+  const cli = path.join(here, "loop-cards-cli.mjs");
   writeFileSync(shot, "v1");
   const r = allPass(); r.verified[0].artifact_refs = [artifactRef(shot, "shot.png")];
   writeFileSync(planFile, JSON.stringify(plan)); writeFileSync(resultFile, JSON.stringify(r));
-  const out = execFileSync(process.execPath, [cli, "render", "result", resultFile, "--plan", planFile, "--snapshot-dir", snap], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-  const hrefs = [...out.matchAll(/href="([^"]+)"/g)].map((m) => m[1].replace(/&#(\d+);/g, (_, c) => String.fromCharCode(c)));
-  assert.ok(!hrefs.some((h) => h.startsWith("shot.png")), `no link targets the replaceable original: ${hrefs}`);
+  const render = (...extra) => spawnSync(process.execPath, [cli, "render", "result", resultFile, "--plan", planFile, ...extra], { encoding: "utf8" });
+  const out = render("--snapshot-dir", snap, "--page-dir", pageDir);
+  assert.equal(out.status, 0, out.stderr);
+  const hrefs = [...out.stdout.matchAll(/href="([^"]+)"/g)].map((m) => m[1].replace(/&#(\d+);/g, (_, c) => String.fromCharCode(c)));
   const href = hrefs.find((h) => h.endsWith(r.verified[0].artifact_refs[0].split("#")[1]));
   assert.ok(href, `a link carries the proof's sha256: ${hrefs}`);
-  const target = path.resolve(dir, decodeURI(href.replace(/#.*$/, "")));
-  assert.equal(path.dirname(target), snap, "the link targets the kept copy");
+  writeFileSync(path.join(pageDir, "page.html"), out.stdout);
+  const page = new URL("page.html", await serve(pageDir));
   writeFileSync(shot, "v2"); // the original is replaced after approval
-  assert.equal(readFileSync(target, "utf8"), "v1", "the link still opens the approved bytes");
+  const res = await fetch(new URL(href, page));
+  assert.equal(res.status, 200, `${href} resolves from the Page to ${new URL(href, page)}`);
+  assert.equal(await res.text(), "v1", "the link still opens the approved bytes");
+  writeFileSync(shot, "v1");
+  const bare = render("--snapshot-dir", snap);
+  assert.equal(bare.status, 1, "a kept-copy link needs to know the Page's folder");
+  assert.equal(bare.stdout, "");
+  assert.match(bare.stderr, /--page-dir/);
+  const outside = render("--snapshot-dir", path.join(work, "snap"), "--page-dir", pageDir);
+  assert.equal(outside.status, 1, "a kept copy outside the Page's folder cannot be served");
+  assert.match(outside.stderr, /not inside --page-dir/);
 });
 
 test("re-review 2: each Decision names its card's subject, so two plans never ask the same question", () => {
