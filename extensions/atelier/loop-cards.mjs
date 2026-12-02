@@ -13,17 +13,17 @@ const NO_GRANT = "Approving grants no merge, deploy, send or spend.";
 /** The choice meanings are part of the offer: changing what a button means changes offerRef. */
 export const CHOICES = {
   plan: [
-    { label: "Approve and build", meaning: "Build this change and return a Result covering every promised evidence item. Grants no merge, deploy, send or spend." },
-    { label: "Save and defer", meaning: "Keep this plan; nothing starts." },
-    { label: "Abandon", meaning: "Drop this offer; the Workstream and its files stay." },
+    { label: "Approve this build", meaning: "Build this change and return a Result with a row for every promised evidence item. Grants no merge, deploy, send or spend." },
+    { label: "Defer", meaning: "Keep this plan; nothing starts." },
+    { label: "Decline", meaning: "Drop this offer; the Workstream and its files stay." },
   ],
   result: [
-    { label: "Ready for production", meaning: "Records your judgment on this candidate only; nothing is merged, deployed, sent or spent." },
-    { label: "Review carefully", meaning: "A fresh independent review, then a new Result." },
-    { label: "Send back", meaning: "Fix what your note says, then a new Result." },
-    { label: "Drop", meaning: "Stop this item; its work is kept." },
+    { label: "Ready (judgment only, no merge)", meaning: "Records your judgment on this candidate only; nothing is merged, deployed, sent or spent." },
+    { label: "Revise", meaning: "Fix what your note says, then a new Result on the same plan." },
+    { label: "Not enough evidence", meaning: "The proof shown does not let you judge; collect the missing or better evidence, then a new Result." },
   ],
 };
+const REVISE_BY_NOTE = "To change the plan, reply or add a note: the revised plan comes back as a new card.";
 
 const FIELDS = {
   plan: ["item_id", "workstream_id", "lane", "outcome", "why_now", "proposed_change", "evidence", "keep_fixed", "ask_first", "required_actions", "round_limit"],
@@ -43,8 +43,9 @@ const canonical = (value) => Array.isArray(value) ? `[${value.map(canonical).joi
   : value && typeof value === "object"
     ? `{${Object.keys(value).filter((k) => value[k] !== undefined).sort().map((k) => `${JSON.stringify(k)}:${canonical(value[k])}`).join(",")}}`
     : JSON.stringify(value);
-// shortcut: artifact refs are hashed as written, so new bytes behind an unchanged path keep the offerRef; put the
-// file's sha256 in the ref when that matters.
+// Artifact refs are hashed as written; a local one carries its bytes' sha256 (artifactRef), so a replaced screenshot
+// at the same commit changes offerRef. shortcut: an http(s) ref is trusted as written, hash its bytes too when a
+// remote artifact can change under one URL.
 const payload = (card) => { const kind = kindOf(card); return canonical({ schema: SCHEMA, kind, choices: CHOICES[kind], card: normalize(card) }); };
 
 /** sha256 over the canonical card (sorted keys, artifact refs included) and its choice meanings; use as `atl-ver`. */
@@ -53,6 +54,26 @@ export const offerRef = (card) => createHash("sha256").update(payload(card)).dig
 /** A link Thomas may open: http(s) or a path. No other scheme, and nothing a browser would reinterpret. */
 export const safeLink = (ref) => typeof ref === "string" && ref !== "" && !/[\s\x00-\x1f\x7f<>"'`\\]/.test(ref)
   && !ref.startsWith("//") && (/^https?:\/\/[^/]/i.test(ref) || !/^[^/?#]*:/.test(ref));
+const remote = (ref) => /^https?:/i.test(ref);
+const HASHED = /#sha256=([0-9a-f]{64})$/;
+const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+
+/** A local artifact's ref: `href` (default: the path as given) plus `#sha256=` of the file's bytes. */
+export const artifactRef = (file, href = file) => `${href}#sha256=${sha256(readFileSync(file))}`;
+
+/** Errors for local artifact refs whose file under `baseDir` is gone or no longer has the hashed bytes. */
+export function checkArtifacts(result, baseDir) {
+  const e = [];
+  for (const ref of (result.verified ?? []).flatMap((row) => row.artifact_refs ?? [])) {
+    const hash = !remote(ref) && ref.match(HASHED)?.[1];
+    if (!hash) continue;
+    const file = path.resolve(baseDir, decodeURI(ref.replace(/[?#].*$/, "")));
+    let bytes;
+    try { bytes = readFileSync(file); } catch { e.push(`artifact ${ref} is not readable at ${file}`); continue; }
+    if (sha256(bytes) !== hash) e.push(`artifact ${ref} changed: its bytes no longer match the sha256 in the ref`);
+  }
+  return e;
+}
 
 const text = (v) => typeof v === "string" && v.trim() !== "";
 function fields(errors, obj, allowed, where) {
@@ -83,6 +104,8 @@ export function validatePlan(plan) {
       else if (seen.has(ev.id)) e.push(`${w}.id ${ev.id} is promised twice`);
       seen.add(ev.id);
       for (const f of FIELDS.evidence.slice(1)) if (!text(ev[f])) e.push(`${w}.${f} is required`);
+      // One sentence, shaped like "Show me X happening on Y; I will judge Z."
+      if (text(ev.what_thomas_sees) && /\n|[.!?]\s+\S/.test(ev.what_thomas_sees.trim())) e.push(`${w}.what_thomas_sees must be one sentence: "Show me X happening on Y; I will judge Z."`);
     });
   }
   strings(e, p.keep_fixed, "plan.keep_fixed");
@@ -92,7 +115,8 @@ export function validatePlan(plan) {
   return e;
 }
 
-/** Errors in a Result card against the Plan Thomas approved; empty when it is valid. */
+/** Errors in a Result card against the Plan Thomas approved; empty when it is valid. Missing evidence is valid: it
+ *  renders as a held Result. Only a broken shape or coverage (an absent, unknown or duplicate row) is an error. */
 export function validateResult(result, approvedPlan) {
   const planErrors = validatePlan(approvedPlan);
   if (planErrors.length) return planErrors.map((m) => `approved ${m}`);
@@ -118,7 +142,10 @@ export function validateResult(result, approvedPlan) {
     if (!text(row.observed)) e.push(row.status === "missing" ? `${w} is missing and needs a reason in observed` : `${w}.observed is required`);
     if (!Array.isArray(row.artifact_refs)) { e.push(`${w}.artifact_refs must be a list`); return; }
     if (row.status !== "missing" && row.artifact_refs.length === 0) e.push(`${w} is ${row.status} and needs at least one artifact ref`);
-    for (const ref of row.artifact_refs) if (!safeLink(ref)) e.push(`${w} has an unsafe artifact ref ${JSON.stringify(ref)}`);
+    for (const ref of row.artifact_refs) {
+      if (!safeLink(ref)) e.push(`${w} has an unsafe artifact ref ${JSON.stringify(ref)}`);
+      else if (!remote(ref) && !HASHED.test(ref)) e.push(`${w} has a local artifact ref ${JSON.stringify(ref)} without #sha256= of its bytes (use artifactRef)`);
+    }
   });
   for (const id of promised) if (!seen.has(id)) e.push(`result.verified has no row for promised evidence ${id}`);
   return e;
@@ -160,6 +187,7 @@ export function renderPlan(plan) {
     onlyYou(p.required_actions),
     `<p atl-key="limits">At most ${p.round_limit} fix rounds on this plan. ${NO_GRANT}</p>`,
     choices("plan"),
+    `<p>${REVISE_BY_NOTE}</p>`,
     `</article>`,
   ].filter(Boolean).join("\n");
 }
@@ -169,18 +197,20 @@ export function renderResult(result, plan) {
   valid(validateResult(result, plan));
   const p = normalize(plan), rows = new Map(result.verified.map((r) => [r.id, r]));
   const count = (status) => result.verified.filter((r) => r.status === status).length;
-  const held = result.round === p.round_limit && count("pass") < p.evidence.length;
+  const all = p.evidence.length, missing = count("missing"), failed = count("fail");
+  const held = missing ? `Held: ${missing} of ${all} promised evidence missing.`
+    : failed && result.round === p.round_limit ? `Held: the last of ${p.round_limit} fix rounds is used and ${failed} of ${all} promised evidence failed.` : "";
   return [
     `<article class="loop-card loop-result" atl-key="result-${p.item_id}" atl-ver="${offerRef(result)}">`,
     `<h3>Result · ${esc(p.lane)} · ${esc(p.outcome)}</h3>`,
-    `<p atl-key="summary"><strong>${count("pass")} pass · ${count("fail")} fail · ${count("missing")} missing</strong> · round ${result.round} of ${p.round_limit}${held ? " · HELD: the last fix round is used; the gaps stay open until you decide" : ""}</p>`,
+    `<p atl-key="summary">${held ? `<strong>${held}</strong> ` : ""}${count("pass")} pass · ${failed} fail · ${missing} missing · round ${result.round} of ${p.round_limit}</p>`,
     `<p atl-key="changed"><strong>What changed:</strong> ${esc(result.what_changed)}</p>`,
     `<p atl-key="candidate"><strong>Candidate:</strong> <code>${esc(result.candidate_ref)}</code></p>`,
-    `<table atl-key="verified"><caption>Promised evidence, in plan order</caption><thead><tr><th>Promised</th><th>Status</th><th>Observed</th><th>Proof</th></tr></thead><tbody>`,
+    `<table atl-key="verified"><caption>Promised evidence, in plan order</caption><thead><tr><th>Promised</th><th>You asked to see</th><th>Status</th><th>Observed</th><th>Proof</th></tr></thead><tbody>`,
     ...p.evidence.map((ev) => {
       const r = rows.get(ev.id);
       const proof = r.artifact_refs.map((ref) => `<a href="${esc(ref)}">${esc(ref)}</a>`).join("<br>") || "none";
-      return `<tr atl-key="${ev.id}" data-status="${r.status}"><td>${esc(ev.id)} · ${esc(ev.expected)}</td><td><strong>${r.status.toUpperCase()}</strong></td><td>${esc(r.observed)}</td><td>${proof}</td></tr>`;
+      return `<tr atl-key="${ev.id}" data-status="${r.status}"><td>${esc(ev.id)} · ${esc(ev.expected)}</td><td>${esc(ev.what_thomas_sees)}</td><td><strong>${r.status.toUpperCase()}</strong></td><td>${esc(r.observed)}</td><td>${proof}</td></tr>`;
     }),
     `</tbody></table>`,
     `<p atl-key="risk"><strong>Risk:</strong> ${esc(result.risk)}</p>`,

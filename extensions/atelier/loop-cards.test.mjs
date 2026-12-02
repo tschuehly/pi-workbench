@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { offerRef, renderPlan, renderResult, snapshot, validatePlan, validateResult } from "./loop-cards.mjs";
+import { artifactRef, checkArtifacts, CHOICES, offerRef, renderPlan, renderResult, snapshot, validatePlan, validateResult } from "./loop-cards.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const scratch = () => mkdtempSync(path.join(process.env.PI_TMP ?? tmpdir(), "loop-cards-"));
@@ -20,8 +20,8 @@ const plan = {
   why_now: "Asked which of Mike's contacts emailed in 30 days, Luna looked for Mike among contacts and found nobody.",
   proposed_change: "Change the lookup guidance, not the contacts or their permissions.",
   evidence: [
-    { id: "fresh-starts", expected: "Three answers, each from a fresh database", method: "dev-run me-evals", artifact_kind: "run log", what_thomas_sees: "Three run links with their database ids" },
-    { id: "blind-names", expected: "At least two answers name exactly the nine", method: "names listed before the expected nine", artifact_kind: "transcript", what_thomas_sees: "The names beside the expected nine" },
+    { id: "fresh-starts", expected: "Three answers, each from a fresh database", method: "dev-run me-evals", artifact_kind: "run log", what_thomas_sees: "Show me three runs starting on empty databases; I will judge whether their ids differ." },
+    { id: "blind-names", expected: "At least two answers name exactly the nine", method: "names listed before the expected nine", artifact_kind: "transcript", what_thomas_sees: "Show me the names each run gave beside the expected nine; I will judge whether two runs match exactly." },
   ],
   keep_fixed: ["Contacts and their permissions"],
   ask_first: ["Any spend over the trial budget"],
@@ -81,7 +81,7 @@ test("offerRef is stable across key order and an omitted default round_limit", (
 test("offerRef changes on any material edit, including an artifact ref at the same commit", () => {
   const edits = [
     (p) => { p.outcome += "!"; },
-    (p) => { p.evidence[1].what_thomas_sees = "Only a count"; },
+    (p) => { p.evidence[1].what_thomas_sees = "Show me only a count; I will judge it."; },
     (p) => { p.evidence.reverse(); },
     (p) => { p.keep_fixed = []; },
     (p) => { p.round_limit = 4; },
@@ -118,7 +118,7 @@ test("text is HTML-escaped and unsafe link schemes are rejected", () => {
     assert.match(errors(r), /unsafe artifact ref/, JSON.stringify(ref));
     assert.throws(() => renderResult(r, plan), /unsafe artifact ref/);
   }
-  const ok = result(); ok.verified[0].artifact_refs = ["https://example.test/a?b=1&c=2", "evidence/run-2.log"];
+  const ok = result(); ok.verified[0].artifact_refs = ["https://example.test/a?b=1&c=2", `evidence/run-2.log#sha256=${"a".repeat(64)}`];
   assert.deepEqual(validateResult(ok, plan), []);
   assert.match(renderResult(ok, plan), /href="https:\/\/example\.test\/a\?b=1&#38;c=2"/);
 });
@@ -143,11 +143,69 @@ test("renderers are deterministic, keyed, versioned, and show every row in plan 
   assert.ok(html.indexOf('atl-key="fresh-starts"') < html.indexOf('atl-key="blind-names"'), "plan order, not result order");
   assert.match(html, /<tr atl-key="fresh-starts" data-status="missing">.*<strong>MISSING<\/strong>.*All three runs shared one database\./);
   assert.match(html, /<tr atl-key="blind-names" data-status="fail">.*<strong>FAIL<\/strong>/);
-  assert.match(html, /0 pass · 1 fail · 1 missing/);
-  assert.match(renderResult({ ...result(), round: 3 }, plan), /HELD/);
+  assert.match(html, /<strong>Held: 1 of 2 promised evidence missing\.<\/strong> 0 pass · 1 fail · 1 missing · round 1 of 3/);
+  assert.match(html, /<td>Show me the names each run gave beside the expected nine; I will judge whether two runs match exactly\.<\/td><td><strong>FAIL/, "the promise sits beside the observed result");
+  const lastRound = { ...result(), round: 3 };
+  lastRound.verified[1] = { ...lastRound.verified[1], status: "pass", artifact_refs: ["https://example.test/db"] };
+  assert.match(renderResult(lastRound, plan), /Held: the last of 3 fix rounds is used and 1 of 2 promised evidence failed\./);
+  assert.doesNotMatch(renderResult({ ...lastRound, round: 2 }, plan), /Held/);
   const planHtml = renderPlan(plan);
   assert.match(planHtml, new RegExp(`atl-key="plan-luna-owner-lookup" atl-ver="${offerRef(plan)}"`));
   assert.match(planHtml, /grants no merge, deploy, send or spend/);
+});
+
+test("a result with every promised evidence missing is valid and renders as a held Result with its reasons", () => {
+  const r = result();
+  r.verified = plan.evidence.map((ev) => ({ id: ev.id, status: "missing", observed: `No run for ${ev.id}: the VM quota was spent.`, artifact_refs: [] }));
+  assert.deepEqual(validateResult(r, plan), []);
+  const html = renderResult(r, plan);
+  assert.match(html, /Held: 2 of 2 promised evidence missing\./);
+  for (const ev of plan.evidence) assert.match(html, new RegExp(`<tr atl-key="${ev.id}" data-status="missing">.*No run for ${ev.id}: the VM quota was spent\\.`));
+});
+
+test("trial: a result approved against plan A is rejected against its rewrite B, and both snapshots survive", () => {
+  const dir = scratch(), a = clone(plan), b = { ...clone(plan), proposed_change: "Rewrite the contacts table instead." };
+  const fileA = snapshot(a, dir), fileB = snapshot(b, dir), bodyA = readFileSync(fileA, "utf8");
+  const r = result(a);
+  assert.deepEqual(validateResult(r, a), []);
+  assert.match(errors(r, b), /approved_plan_ref is not this plan's offerRef/);
+  assert.throws(() => renderResult(r, b), /approved_plan_ref/);
+  assert.notEqual(fileA, fileB);
+  assert.equal(readFileSync(fileA, "utf8"), bodyA);
+  assert.equal(JSON.parse(readFileSync(fileA, "utf8")).card.proposed_change, a.proposed_change);
+  assert.equal(JSON.parse(readFileSync(fileB, "utf8")).card.proposed_change, b.proposed_change);
+});
+
+test("a local artifact ref carries its bytes' sha256: replaced bytes at the same commit change offerRef", () => {
+  const dir = scratch(), shot = path.join(dir, "after.png");
+  writeFileSync(shot, "first screenshot");
+  const before = result(); before.verified[0].artifact_refs = [artifactRef(shot, "after.png")];
+  assert.match(before.verified[0].artifact_refs[0], /^after\.png#sha256=[0-9a-f]{64}$/);
+  assert.deepEqual(validateResult(before, plan), []);
+  assert.deepEqual(checkArtifacts(before, dir), []);
+  writeFileSync(shot, "retaken screenshot");
+  assert.match(checkArtifacts(before, dir).join("\n"), /after\.png#sha256=.* changed/, "a stale hash is caught");
+  const after = result(); after.verified[0].artifact_refs = [artifactRef(shot, "after.png")];
+  assert.equal(after.candidate_ref, before.candidate_ref);
+  assert.notEqual(offerRef(after), offerRef(before));
+  const bare = result(); bare.verified[0].artifact_refs = ["after.png"];
+  assert.match(errors(bare), /local artifact ref "after\.png" without #sha256=/);
+});
+
+test("offerRef covers the choice meanings", () => {
+  const ref = offerRef(result()), meaning = CHOICES.result[0].meaning;
+  try {
+    CHOICES.result[0].meaning = "Merges and deploys.";
+    assert.notEqual(offerRef(result()), ref);
+  } finally { CHOICES.result[0].meaning = meaning; }
+  assert.equal(offerRef(result()), ref);
+  assert.match(renderResult(result(), plan), /Ready \(judgment only, no merge\).*Revise.*Not enough evidence/s);
+  assert.match(renderPlan(plan), /Approve this build.*Defer.*Decline.*reply or add a note/s);
+});
+
+test("what_thomas_sees is one sentence", () => {
+  const p = clone(plan); p.evidence[0].what_thomas_sees = "Show me three runs. Then I judge.";
+  assert.match(validatePlan(p).join("\n"), /what_thomas_sees must be one sentence/);
 });
 
 test("the CLI prints the card, snapshots it, and refuses an invalid one", () => {
@@ -162,4 +220,13 @@ test("the CLI prints the card, snapshots it, and refuses an invalid one", () => 
   assert.equal(bad.status, 1);
   assert.equal(bad.stdout, "");
   assert.match(bad.stderr, /exceeds the plan's round_limit/);
+  writeFileSync(path.join(dir, "shot.png"), "v1");
+  const ref = execFileSync(process.execPath, [cli, "ref", "shot.png"], { cwd: dir, encoding: "utf8" }).trim();
+  assert.equal(ref, artifactRef(path.join(dir, "shot.png"), "shot.png"));
+  const withShot = result(); withShot.verified[0].artifact_refs = [ref];
+  writeFileSync(resultFile, JSON.stringify(withShot));
+  writeFileSync(path.join(dir, "shot.png"), "v2");
+  const stale = spawnSync(process.execPath, [cli, "render", "result", resultFile, "--plan", planFile, "--artifact-dir", dir], { encoding: "utf8" });
+  assert.equal(stale.status, 1);
+  assert.match(stale.stderr, /shot\.png#sha256=.* changed/);
 });
