@@ -341,3 +341,73 @@ test("r2 fixes 3-4: the README routes card findings to the builder and says the 
   assert.doesNotMatch(readme, /rewrite is rejected although its wording is fine/);
   assert.match(readme, /The number check only warns/);
 });
+
+// --- fix round 4 ---
+
+test("r4 fix 1: card findings keep their quote, why and needs in all three reports, and card rewrites stay refused", () => {
+  const card = { key: "plan/change", quote: "Rebase #131 onto master at 86a39ed.", why: "which environment is the green lane?", rewrite: "Bring #131 up to date.", example: "e" };
+  const need = { key: "plan/change", quote: "Rebase #131 onto master at 86a39ed.", why: "rebase?", rewrite: null, needs: "what a rebase changes" };
+  const res = aggregate(blocks, [read("a--sol", { confusing: [card] }), read("b--sol", { confusing: [need] })]);
+  const f = res.flagged.find((x) => x.key === "plan/change");
+  assert.equal(f.best, null, "card rewrites stay refused");
+  assert.deepEqual(f.cardFindings, [
+    { by: "a--sol", quote: card.quote, why: card.why },
+    { by: "b--sol", quote: need.quote, why: "rebase?", needs: "what a rebase changes" },
+  ]);
+  const json = JSON.parse(JSON.stringify(res)), md = reportMarkdown(res), html = reportHtml(res);
+  assert.ok(json.flagged[0].cardFindings.length === 2);
+  assert.match(md, /Card content: not rewritten on the Page; send these findings to the card's builder\.\n {2}- a--sol: "Rebase #131 onto master at 86a39ed\." — which environment is the green lane\?\n {2}- b--sol: .* Needs: what a rebase changes/);
+  assert.match(html, /a--sol: “Rebase #131 onto master at 86a39ed\.” — which environment is the green lane\?/);
+});
+
+const ANSWER_PAGE = `<section atl-key="design">
+  <div atl-key="q-a" atl-decide="Yes|No"><p>Question A</p></div>
+  <div atl-key="q-b" atl-decide="Yes|No"><p>Question B</p></div>
+  <div atl-key="q-c" atl-decide="Yes|No"><p>Question C</p></div>
+  <div atl-key="q-d" atl-decide="Yes|No"><p>Question D</p></div>
+</section>
+<article atl-key="plan" atl-decide="Approve|Defer" atl-ver="v2"><p>Plan</p></article>`;
+const ev = (seq, o) => JSON.stringify({ seq, at: 1000 + seq, origin: "human", delivery: "immediate", ...o });
+const EVENTS = [
+  ev(1, { type: "decide", decision: "design/q-a", key: "design/q-a", option: "No", options: "Yes|No" }),
+  ev(2, { type: "decide", decision: "design/q-b", key: "design/q-b", option: "Yes", options: "Yes|No" }),
+  ev(3, { type: "undo", target: 2 }),
+  ev(4, { type: "decide", decision: "plan", key: "plan", option: "Approve", options: "Approve|Defer", ver: "v1" }),
+  ev(5, { type: "decide", decision: "design/q-c", key: "design/q-c", option: "only on Fridays", custom: true, options: "Yes|No" }),
+  ev(6, { type: "decide", decision: "design/q-a", key: "design/q-a", option: "Yes", options: "Yes|No" }),
+].join("\n") + "\n";
+
+test("r4 fix 2: --answers marks answered Decisions from the Event Log, read-only, through Atelier's reducer", async () => {
+  const dir = tmp();
+  try {
+    const page = path.join(dir, "page.html"), events = path.join(dir, "page.html.events.jsonl");
+    writeFileSync(page, ANSWER_PAGE);
+    writeFileSync(events, EVENTS);
+    const m = await prepare(page, path.join(dir, "run"), { shots: false, answers: events });
+    const text = readFileSync(path.join(dir, "run", "page.txt"), "utf8");
+    const answeredLine = (k) => text.split(`[${k}]`)[1]?.split("\n")[1];
+    assert.equal(answeredLine("design/q-a"), "Answered: Yes", "the latest answer wins");
+    assert.notEqual(answeredLine("design/q-b")?.startsWith("Answered"), true, "an undone answer gives none");
+    assert.notEqual(answeredLine("plan")?.startsWith("Answered"), true, "an answer on an older atl-ver gives none");
+    assert.equal(answeredLine("design/q-c"), "Answered: custom answer", "a custom answer's text stays private");
+    assert.notEqual(answeredLine("design/q-d")?.startsWith("Answered"), true);
+    const bl = JSON.parse(readFileSync(path.join(dir, "run", "blocks.json"), "utf8"));
+    assert.deepEqual(bl.filter((b) => b.answered).map((b) => [b.key, b.answered]), [["design/q-a", { option: "Yes" }], ["design/q-c", { custom: true, option: null }]]);
+    assert.equal(readFileSync(events, "utf8"), EVENTS, "the events file is byte for byte unchanged");
+    assert.ok(!readdirSync(path.join(dir, "run")).some((n) => n.includes("events")), "the events file is not copied");
+    assert.equal(m.answers.answered, 2);
+    await prepare(page, path.join(dir, "run2"), { shots: false, answers: events, includeCustom: true });
+    assert.match(readFileSync(path.join(dir, "run2", "page.txt"), "utf8"), /\[design\/q-c\][^\n]*\nAnswered: only on Fridays/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("r4 fix 2: an events file from another page is refused before anything is written", async () => {
+  const dir = tmp();
+  try {
+    const page = path.join(dir, "page.html"), events = path.join(dir, "other.events.jsonl");
+    writeFileSync(page, ANSWER_PAGE);
+    writeFileSync(events, ev(1, { type: "decide", decision: "elsewhere/q", key: "elsewhere/q", option: "Yes", options: "Yes|No" }) + "\n");
+    await assert.rejects(prepare(page, path.join(dir, "run"), { shots: false, answers: events }), /answers none of this page's Decisions/);
+    assert.equal(existsSync(path.join(dir, "run")), false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

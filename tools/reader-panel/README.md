@@ -28,8 +28,14 @@ rewrite keeps the meaning, so the report calls each one suggested wording to che
 1. Prepare. From the pi-workbench root, with the Page's served URL (or its HTML file):
 
    ```sh
-   node tools/reader-panel/panel.mjs prepare <url|page.html> --out <run-dir>
+   node tools/reader-panel/panel.mjs prepare <url|page.html> --out <run-dir> --answers <page.html>.events.jsonl
    ```
+
+   Pass the live Page's Event Log (the `.events.jsonl` beside the Page) with `--answers`, so readers see which
+   Decisions the owner already answered: each answered Decision gets an `Answered: <option>` line, decided by
+   Atelier's own reducer (undo, a newer `atl-ver`, replaced questions). A custom answer shows as `Answered: custom
+   answer` unless `--answers-include-custom` is given. The log is only read, never written or copied, and `prepare`
+   refuses a log that answers none of the Page's Decisions.
 
    It writes `page.txt` (visible text, one `[atl-key]` section per Key), `blocks.json`, phone and desktop
    screenshots (first screen and whole page, via `agent-browser`; skipped with a warning when no browser runs, or
@@ -66,7 +72,8 @@ Paste after the step that writes the morning Page and before the step that links
 ### Reader panel
 
 Before linking the Page, run the reader panel on it (`tools/reader-panel/README.md` in pi-workbench, "Run the
-panel"): `prepare` the served URL into `~/.pi-workbench/scratch/<workstream-id>/reader-panel/<date>/`, launch the
+panel"): `prepare` the served URL into `~/.pi-workbench/scratch/<workstream-id>/reader-panel/<date>/` with
+`--answers` naming the Page's `.events.jsonl`, launch the
 12 reads from its `manifest.json` as background Subagents, then `aggregate`. Rewrite every flagged block outside
 the loop cards with the report's simpler wording and example (wording only: keep numbers, option labels and Keys);
 send findings on a card to that card's builder instead of editing it. Paste
