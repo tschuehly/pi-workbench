@@ -1,16 +1,18 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 import { fileURLToPath } from "node:url";
 import * as loopCards from "./loop-cards.mjs";
 import { artifactRef, checkArtifacts, CHOICES, offerRef, renderPlan, renderResult, snapshot, validatePlan, validateResult } from "./loop-cards.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const scratch = () => mkdtempSync(path.join(process.env.PI_TMP ?? tmpdir(), "loop-cards-"));
+const roots = [];
+after(() => { for (const root of roots) rmSync(root, { recursive: true, force: true }); });
+const scratch = () => { const root = mkdtempSync(path.join(process.env.PI_TMP ?? tmpdir(), "loop-cards-")); roots.push(root); return root; };
 const clone = (v) => structuredClone(v);
 
 const plan = {
