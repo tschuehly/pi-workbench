@@ -60,18 +60,19 @@ export function extractBlocks(html) {
     const parent = stack.findLast((f) => f.block)?.block;
     const locked = (stack.at(-1)?.locked ?? false) || /(^|\s)loop-card(\s|$)/.test(attr(attrs, "class") ?? "") || hasAttr(attrs, "data-reader-lock");
     const own = attr(attrs, "atl-key");
+    // A Key's version is the nearest atl-ver on it or an ancestor, as the Kernel's verOf (closest("[atl-ver]")).
+    const ver = attr(attrs, "atl-ver") ?? stack.at(-1)?.ver;
     const alt = name === "img" && attr(attrs, "alt") ? ` [image: ${attr(attrs, "alt")}] ` : "";
     let block;
     if (own !== undefined) {
       block = { key: parent ? `${parent.key}/${own}` : own, text: alt, locked };
-      const ver = attr(attrs, "atl-ver");
       if (ver) block.ver = ver;
       const decide = attr(attrs, "atl-decide");
       if (decide) block.decide = { options: decide.split("|").map((s) => s.trim()), rec: attr(attrs, "atl-rec") ?? null };
       blocks.push(block);
     } else if (alt) owner().text += alt;
     if (VOID.has(name) || attrs.trimEnd().endsWith("/")) continue; // a keyed <img> is a block of its own, with no children
-    stack.push({ tag: name, block, locked });
+    stack.push({ tag: name, block, locked, ver });
   }
   for (const b of blocks) b.text = tidy(b.text);
   loose.text = tidy(loose.text);
@@ -82,7 +83,7 @@ export function extractBlocks(html) {
 export function pageText(blocks) {
   return blocks.map((b) => {
     const head = b.decide ? ` (Decision. Options: ${b.decide.options.map((o) => `"${o}"`).join(" | ")}${b.decide.rec ? `; recommended: "${b.decide.rec}"` : ""})` : "";
-    return `[${b.key}]${head}\n${b.answered ? `Answered: ${b.answered.custom && !b.answered.option ? "custom answer" : b.answered.option}\n` : ""}${b.text || "(no text of its own)"}`;
+    return `[${b.key}]${head}\n${b.answered ? `Answered${b.answered.custom ? " (own answer)" : ""}: ${b.answered.option}\n` : ""}${b.text || "(no text of its own)"}`;
   }).join("\n\n");
 }
 
@@ -121,22 +122,28 @@ export function readerPrompt({ personaId, model, text, shots, output, decisions,
 /**
  * Marks each Decision the owner has answered on its current version, from the Page's Event Log (read-only text).
  * Atelier's own reducer decides: undo, version changes (atl-ver), custom answers and replaced questions are its rules.
- * A custom answer's text stays private unless includeCustom. Throws when the log names none of the Page's Decisions.
+ * A derived Decision marks a block only when it is that block's declared Decision: same id (the Key address) and the
+ * same options; an agent's question attached to the same Key is a different Decision. Answers, custom ones included,
+ * go to readers in full (decision A30). Throws when no answer in the log is to one of the Page's Decisions by id and
+ * options, i.e. the log belongs to another page.
  */
-export function applyAnswers(blocks, eventsText, { includeCustom = false } = {}) {
+export function applyAnswers(blocks, eventsText) {
   const entries = String(eventsText).split("\n").filter((l) => l.trim()).map((l, i) => { try { return JSON.parse(l); } catch { throw new Error(`events line ${i + 1} is not JSON`); } });
-  const decisions = blocks.filter((b) => b.decide);
-  const ids = new Set(decisions.map((b) => b.key));
+  const decisions = new Map(blocks.filter((b) => b.decide).map((b) => [b.key, b]));
+  const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+  const pipe = (o) => String(o ?? "").split("|").map((x) => x.trim()).filter(Boolean);
+  // Page-declared answers carry their options, so the log itself says which Decision each answer was to.
   const decides = entries.filter((e) => e.type === "decide");
-  if (!decides.some((e) => ids.has(e.decision) || ids.has(e.key))) throw new Error(`the events file answers none of this page's Decisions (${decides.length} answers in it); pass the page's own .events.jsonl`);
+  if (!decides.some((e) => decisions.has(e.decision) && same(pipe(e.options), decisions.get(e.decision).decide.options)))
+    throw new Error(`no answer in the events file is to one of this page's Decisions (matched by id and options; ${decides.length} answers in it); pass the page's own .events.jsonl`);
   const byKey = new Map(blocks.map((b) => [b.key, b]));
-  const declared = decisions.map((b) => ({ id: b.key, key: b.key, declared: true, options: b.decide.options.map((label) => ({ label, recommended: label === b.decide.rec })) }));
+  const declared = [...decisions.values()].map((b) => ({ id: b.key, key: b.key, declared: true, options: b.decide.options.map((label) => ({ label, recommended: label === b.decide.rec })) }));
   const st = publicState(derive(entries, (k) => byKey.get(k)?.ver ?? null, declared));
   let n = 0;
   for (const d of st.decisions) {
-    const b = byKey.get(d.key);
-    if (!b?.decide || d.state !== "done") continue;
-    b.answered = d.custom ? { custom: true, option: includeCustom ? d.answer : null } : { option: d.answer };
+    const b = decisions.get(d.id);
+    if (!b || !d.declared || d.state !== "done" || !same(d.options, b.decide.options) || !(d.custom || b.decide.options.includes(d.answer))) continue;
+    b.answered = d.custom ? { custom: true, option: d.answer } : { option: d.answer };
     n += 1;
   }
   return n;
@@ -144,12 +151,12 @@ export function applyAnswers(blocks, eventsText, { includeCustom = false } = {})
 
 // prepare writes only into a folder it creates itself, and never deletes anything (decision A27): an existing
 // folder, empty or not, or a symlink is refused, so old reads cannot mix with a new run and no file is lost.
-export async function prepare(target, out, { shots = true, answers = null, includeCustom = false } = {}) {
+export async function prepare(target, out, { shots = true, answers = null } = {}) {
   const isUrl = /^https?:/i.test(target);
   const html = isUrl ? await (await fetch(target)).text() : readFileSync(target, "utf8");
   const pageBlocks = extractBlocks(html);
   // The Event Log is only read, never written or copied (it is the owner's record of his answers).
-  const answered = answers ? applyAnswers(pageBlocks, readFileSync(answers, "utf8"), { includeCustom }) : null;
+  const answered = answers ? applyAnswers(pageBlocks, readFileSync(answers, "utf8")) : null;
   mkdirSync(path.dirname(path.resolve(out)), { recursive: true });
   try { mkdirSync(out); } // atomic: fails when anything (folder, file, symlink) already has this name
   catch (e) { if (e.code === "EEXIST") throw new Error(`${out} already exists; prepare writes only into a new folder. Pick a new --out, e.g. a dated one such as reader-panel/${new Date().toISOString().slice(0, 16).replace(/:/g, "")}`); throw e; }
@@ -369,14 +376,14 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const opt = (n) => { const i = rest.indexOf(n); return i >= 0 ? rest[i + 1] : undefined; };
   try {
     if (cmd === "prepare" && target && opt("--out")) {
-      const m = await prepare(target, opt("--out"), { shots: !rest.includes("--no-screenshots"), answers: opt("--answers") ?? null, includeCustom: rest.includes("--answers-include-custom") });
+      const m = await prepare(target, opt("--out"), { shots: !rest.includes("--no-screenshots"), answers: opt("--answers") ?? null });
       console.log(`${m.reads.length} prompts, ${m.screenshots.length} screenshots, run ${m.runId}: ${path.join(opt("--out"), "manifest.json")}`);
     } else if (cmd === "aggregate" && target) {
       const r = aggregateDir(target, { min: Number(opt("--min") ?? 2) });
       const list = (l) => l.map((f) => `${f.key} ×${f.count}`).join(", ") || "none";
       console.log(`${r.flagged.length} flagged (${list(r.flagged)}); ${r.optional.length} optional (${list(r.optional)}); ${r.valid.length}/${r.reads} reads valid; ${coverage(r)}; report: ${path.join(target, "report.md")}`);
     } else {
-      console.error("usage: panel.mjs prepare <page.html|url> --out DIR [--no-screenshots] [--answers PAGE.events.jsonl [--answers-include-custom]] | panel.mjs aggregate DIR [--min 2]");
+      console.error("usage: panel.mjs prepare <page.html|url> --out DIR [--no-screenshots] [--answers PAGE.events.jsonl] | panel.mjs aggregate DIR [--min 2]");
       process.exit(2);
     }
   } catch (e) { console.error(`reader-panel: ${e.message}`); process.exit(1); }

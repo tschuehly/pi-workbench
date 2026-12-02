@@ -389,15 +389,13 @@ test("r4 fix 2: --answers marks answered Decisions from the Event Log, read-only
     assert.equal(answeredLine("design/q-a"), "Answered: Yes", "the latest answer wins");
     assert.notEqual(answeredLine("design/q-b")?.startsWith("Answered"), true, "an undone answer gives none");
     assert.notEqual(answeredLine("plan")?.startsWith("Answered"), true, "an answer on an older atl-ver gives none");
-    assert.equal(answeredLine("design/q-c"), "Answered: custom answer", "a custom answer's text stays private");
+    assert.equal(answeredLine("design/q-c"), "Answered (own answer): only on Fridays", "custom answers go to readers in full (A30)");
     assert.notEqual(answeredLine("design/q-d")?.startsWith("Answered"), true);
     const bl = JSON.parse(readFileSync(path.join(dir, "run", "blocks.json"), "utf8"));
-    assert.deepEqual(bl.filter((b) => b.answered).map((b) => [b.key, b.answered]), [["design/q-a", { option: "Yes" }], ["design/q-c", { custom: true, option: null }]]);
+    assert.deepEqual(bl.filter((b) => b.answered).map((b) => [b.key, b.answered]), [["design/q-a", { option: "Yes" }], ["design/q-c", { custom: true, option: "only on Fridays" }]]);
     assert.equal(readFileSync(events, "utf8"), EVENTS, "the events file is byte for byte unchanged");
     assert.ok(!readdirSync(path.join(dir, "run")).some((n) => n.includes("events")), "the events file is not copied");
     assert.equal(m.answers.answered, 2);
-    await prepare(page, path.join(dir, "run2"), { shots: false, answers: events, includeCustom: true });
-    assert.match(readFileSync(path.join(dir, "run2", "page.txt"), "utf8"), /\[design\/q-c\][^\n]*\nAnswered: only on Fridays/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -407,7 +405,69 @@ test("r4 fix 2: an events file from another page is refused before anything is w
     const page = path.join(dir, "page.html"), events = path.join(dir, "other.events.jsonl");
     writeFileSync(page, ANSWER_PAGE);
     writeFileSync(events, ev(1, { type: "decide", decision: "elsewhere/q", key: "elsewhere/q", option: "Yes", options: "Yes|No" }) + "\n");
-    await assert.rejects(prepare(page, path.join(dir, "run"), { shots: false, answers: events }), /answers none of this page's Decisions/);
+    await assert.rejects(prepare(page, path.join(dir, "run"), { shots: false, answers: events }), /no answer in the events file is to one of this page's Decisions/);
     assert.equal(existsSync(path.join(dir, "run")), false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// --- fix round 5 ---
+
+const prepAnswers = async (dir, html, events, name = "run") => {
+  const page = path.join(dir, "page.html"), log = path.join(dir, `${name}.events.jsonl`);
+  writeFileSync(page, html);
+  writeFileSync(log, events);
+  await prepare(page, path.join(dir, name), { shots: false, answers: log });
+  return readFileSync(path.join(dir, name, "page.txt"), "utf8");
+};
+
+test("r5 fix 1: custom answers reach readers verbatim and the redaction flag is gone (A30)", async () => {
+  const dir = tmp();
+  try {
+    const text = await prepAnswers(dir, ANSWER_PAGE, EVENTS);
+    assert.match(text, /\[design\/q-c\][^\n]*\nAnswered \(own answer\): only on Fridays/);
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    for (const f of ["panel.mjs", "README.md"]) assert.doesNotMatch(readFileSync(path.join(here, f), "utf8"), /include-custom|includeCustom|custom answer`/);
+    assert.match(readFileSync(path.join(here, "README.md"), "utf8").replace(/\s+/g, " "), /Readers receive every answer in full, custom \(own\) answers included/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("r5 fix 2: a log sharing only Key names, with other options, is another page's log and is refused", async () => {
+  const dir = tmp();
+  try {
+    const other = [ev(1, { type: "decide", decision: "design/q-a", key: "design/q-a", option: "Ship", options: "Ship|Hold" })].join("\n") + "\n";
+    await assert.rejects(prepAnswers(dir, ANSWER_PAGE, other), /no answer in the events file is to one of this page's Decisions \(matched by id and options/);
+    assert.equal(existsSync(path.join(dir, "run")), false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("r5 fix 3: a Key inherits the nearest ancestor's atl-ver, so an answer on an older version gives no line", async () => {
+  const dir = tmp();
+  try {
+    const html = `<section atl-key="cards" atl-ver="v2"><div class="x"><div atl-key="q" atl-decide="Yes|No"><p>Q</p></div></div></section><div atl-key="free" atl-decide="Yes|No"><p>F</p></div>`;
+    assert.equal(extractBlocks(html).find((b) => b.key === "cards/q").ver, "v2");
+    const old = [ev(1, { type: "decide", decision: "cards/q", key: "cards/q", option: "Yes", options: "Yes|No", ver: "v1" }), ev(2, { type: "decide", decision: "free", key: "free", option: "No", options: "Yes|No" })].join("\n") + "\n";
+    const text = await prepAnswers(dir, html, old);
+    assert.doesNotMatch(text, /\[cards\/q\][^\n]*\nAnswered/, "answered on v1, the card now shows v2");
+    assert.match(text, /\[free\][^\n]*\nAnswered: No/);
+    const now = [ev(1, { type: "decide", decision: "cards/q", key: "cards/q", option: "Yes", options: "Yes|No", ver: "v2" })].join("\n") + "\n";
+    assert.match(await prepAnswers(dir, html, now, "run2"), /\[cards\/q\][^\n]*\nAnswered: Yes/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("r5 fix 4: an agent's question on the same Key does not answer the page's declared Decision there", async () => {
+  const dir = tmp();
+  try {
+    const ask = (seq, id) => JSON.stringify({ seq, at: 1000 + seq, origin: "agent", type: "ask", decision: { id, key: "design/q-d", question: "Later?", options: [{ label: "Maybe" }, { label: "Never" }] } });
+    const log = [
+      ev(1, { type: "decide", decision: "design/q-a", key: "design/q-a", option: "No", options: "Yes|No" }),
+      ask(2, "ask-later"),
+      ev(3, { type: "decide", decision: "ask-later", ask: 2, key: "design/q-d", option: "Maybe" }),
+      ask(4, "design/q-b"),
+      ev(5, { type: "decide", decision: "design/q-b", ask: 4, key: "design/q-d", option: "Never" }),
+    ].join("\n") + "\n";
+    const text = await prepAnswers(dir, ANSWER_PAGE, log);
+    assert.match(text, /\[design\/q-a\][^\n]*\nAnswered: No/);
+    assert.doesNotMatch(text, /\[design\/q-d\][^\n]*\nAnswered/, "the agent's Maybe|Never question at q-d is a different Decision");
+    assert.doesNotMatch(text, /\[design\/q-b\][^\n]*\nAnswered/, "same id but other options: not the declared Yes|No Decision");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

@@ -33,9 +33,10 @@ rewrite keeps the meaning, so the report calls each one suggested wording to che
 
    Pass the live Page's Event Log (the `.events.jsonl` beside the Page) with `--answers`, so readers see which
    Decisions the owner already answered: each answered Decision gets an `Answered: <option>` line, decided by
-   Atelier's own reducer (undo, a newer `atl-ver`, replaced questions). A custom answer shows as `Answered: custom
-   answer` unless `--answers-include-custom` is given. The log is only read, never written or copied, and `prepare`
-   refuses a log that answers none of the Page's Decisions.
+   Atelier's own reducer (undo, a newer `atl-ver`, replaced questions). Readers receive every answer in full, custom (own) answers
+   included, as the screenshots show them anyway. Only the Page's declared Decisions are marked, matched by id and
+   options; an agent's question on the same Key is not. The log is only read, never written or copied, and `prepare`
+   refuses a log with no answer to one of the Page's Decisions by id and options.
 
    It writes `page.txt` (visible text, one `[atl-key]` section per Key), `blocks.json`, phone and desktop
    screenshots (first screen and whole page, via `agent-browser`; skipped with a warning when no browser runs, or
