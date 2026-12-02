@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
@@ -10,25 +11,33 @@ const COLLECT = path.join(path.dirname(fileURLToPath(import.meta.url)), "collect
 const NOW = "2026-12-03T08:00:00.000Z";
 const HEAD = "a".repeat(40);
 const GREEN = [
-  { __typename: "CheckRun", name: "build", status: "COMPLETED", conclusion: "SUCCESS", detailsUrl: "https://ci.example/1" },
+  { __typename: "CheckRun", name: "build", status: "COMPLETED", conclusion: "SUCCESS", detailsUrl: "https://github.com/o/r/actions/runs/1/job/2" },
   { __typename: "StatusContext", context: "lint", state: "SUCCESS", targetUrl: "https://ci.example/2" },
 ];
 const human = (at, login = "alice", extra = {}) => ({ createdAt: at, author: { __typename: "User", login }, ...extra });
+const canonical = (value) => (Array.isArray(value) ? `[${value.map(canonical).join(",")}]`
+  : value && typeof value === "object" ? `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`).join(",")}}`
+  : JSON.stringify(value));
+const offerRef = (card) => createHash("sha256").update(canonical(card)).digest("hex");
 
-function pr({ head = HEAD, draft = false, checks = GREEN, unresolved = 0, comments = [], autoMergeRequest = null } = {}) {
+function pr({ head = HEAD, draft = false, checks = GREEN, unresolved = 0, comments = [], autoMergeRequest = null, merge = "CLEAN", threadsHead = head, pageInfo = { hasNextPage: false } } = {}) {
   return {
-    view: { headRefOid: head, state: "OPEN", isDraft: draft, mergeStateStatus: "CLEAN", reviewDecision: "", url: "https://github.com/o/r/pull/1", statusCheckRollup: checks, autoMergeRequest },
+    view: { headRefOid: head, state: "OPEN", isDraft: draft, mergeStateStatus: merge, reviewDecision: "", url: "https://github.com/o/r/pull/1", statusCheckRollup: checks, autoMergeRequest },
     threads: {
-      reviewThreads: { pageInfo: { hasNextPage: false }, nodes: Array.from({ length: unresolved }, () => ({ isResolved: false, comments: { nodes: [] } })) },
+      headRefOid: threadsHead,
+      reviewThreads: { pageInfo, nodes: Array.from({ length: unresolved }, () => ({ isResolved: false, comments: { nodes: [] } })) },
       comments: { nodes: comments }, reviews: { nodes: [] },
     },
   };
 }
-const plan = { item_id: "item-1", evidence: [{ id: "e1" }, { id: "e2" }] };
-const result = (overrides = {}) => ({ item_id: "item-1", approved_plan_ref: "plan-v1", candidate_ref: HEAD, verified: [{ id: "e1", status: "pass" }, { id: "e2", status: "pass" }], ...overrides });
+const plan = { item_id: "item-1", outcome: "two records stay apart", evidence: [{ id: "e1", expected: "replay" }, { id: "e2", expected: "test" }] };
+const result = (overrides = {}, forPlan = plan) => ({ item_id: "item-1", approved_plan_ref: offerRef(forPlan), candidate_ref: HEAD, verified: [{ id: "e1", status: "pass" }, { id: "e2", status: "pass" }], ...overrides });
+/** The Workstream store's own file format (packages/workstream-store/src/adapters.js). */
+const store = (events) => ({ formatVersion: 1, eventRetention: 1000, nextSequence: (events.at(-1)?.sequence ?? 0) + 1, workstreams: {}, idempotency: {}, events });
+const created = { sequence: 1, workstreamId: "ws-x", revision: 1, records: [{ type: "workstream.created" }] };
 
 /** A fixture world: workstream events, Worker status files, gh answers, cards and the enrollment, all editable between runs. */
-function world({ gh = { "o/r#1": pr() }, events = [{ sequence: 1, workstreamId: "ws-x", revision: 1, records: [{ type: "workstream.created" }] }], workers = {}, cards = { plan, result: result() }, enroll } = {}) {
+function world({ gh = { "o/r#1": pr() }, events = [created], workers = {}, cards = { plan, result: result() }, enroll, extra = {} } = {}) {
   const root = mkdtempSync(path.join(tmpdir(), "cockpit-brief-"));
   roots.push(root);
   const fixture = path.join(root, "fixture");
@@ -36,24 +45,50 @@ function world({ gh = { "o/r#1": pr() }, events = [{ sequence: 1, workstreamId: 
   const w = {
     root, fixture, out: path.join(root, "served", "brief.json"), state: path.join(root, "state"), enroll: path.join(root, "enroll.json"),
     set: (name, value) => writeFileSync(path.join(fixture, name), JSON.stringify(value)),
+    events: (list) => w.set("workstreams.json", store(list)),
     worker: (id, body) => writeFileSync(path.join(fixture, "workers", `${id}.json`), JSON.stringify(body)),
     card: (name, value) => writeFileSync(path.join(root, name), typeof value === "string" ? value : JSON.stringify(value)),
-    run: (...extra) => spawnSync(process.execPath, [COLLECT, "--fixture", fixture, "--out", w.out, "--state", w.state, "--enroll", w.enroll, "--now", NOW, ...extra], { encoding: "utf8" }),
+    run: (...args) => spawnSync(process.execPath, [COLLECT, "--fixture", fixture, "--out", w.out, "--state", w.state, "--enroll", w.enroll, "--now", NOW, ...args], { encoding: "utf8" }),
     brief: () => JSON.parse(readFileSync(w.out, "utf8")),
     item: (lane = "embabel", id = "item-1") => w.brief().lanes[lane].items.find((item) => item.item_id === id),
   };
   w.set("gh.json", gh);
-  w.set("workstreams.json", { events });
+  w.events(events);
   for (const [id, body] of Object.entries(workers)) w.worker(id, body);
   if (cards.plan) w.card("plan.json", cards.plan);
   if (cards.result) w.card("result.json", cards.result);
-  writeFileSync(w.enroll, JSON.stringify(enroll ?? [{ repo: "o/r", number: 1, item_id: "item-1", lane: "embabel", workstream_id: "ws-x", ...(cards.plan ? { plan_ref: "plan.json" } : {}), ...(cards.result ? { result_ref: "result.json" } : {}) }]));
+  writeFileSync(w.enroll, JSON.stringify(enroll ?? [{ repo: "o/r", number: 1, item_id: "item-1", lane: "embabel", workstream_id: "ws-x", ...(cards.plan ? { plan_ref: "plan.json" } : {}), ...(cards.result ? { result_ref: "result.json" } : {}), ...extra }]));
   return w;
 }
+
+/** Live mode with no fixture: HOME holds the store and status files, PATH holds a fake `gh`. */
+function live({ events = [created], workers = {}, gh, holdStoreLock = false }) {
+  const root = mkdtempSync(path.join(tmpdir(), "cockpit-brief-live-"));
+  roots.push(root);
+  const home = path.join(root, "home");
+  const storeDir = path.join(home, ".pi-workbench", "workstreams");
+  const statusDir = path.join(home, ".pi-workbench", "workers", "status");
+  const bin = path.join(root, "bin");
+  for (const dir of [storeDir, statusDir, bin]) mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(storeDir, "workstreams.json"), JSON.stringify(store(events)));
+  if (holdStoreLock) mkdirSync(path.join(storeDir, ".workstreams.lock"));
+  for (const [id, body] of Object.entries(workers)) writeFileSync(path.join(statusDir, `${id}.json`), JSON.stringify(body));
+  writeFileSync(path.join(bin, "gh"), `#!/usr/bin/env node\n${gh}\n`);
+  chmodSync(path.join(bin, "gh"), 0o755);
+  const enroll = path.join(root, "enroll.json");
+  writeFileSync(enroll, JSON.stringify([{ repo: "o/r", number: 1, item_id: "item-1", lane: "embabel" }]));
+  const out = path.join(root, "brief.json");
+  const state = path.join(root, "state");
+  const args = [COLLECT, "--out", out, "--state", state, "--enroll", enroll, "--now", NOW];
+  const env = { HOME: home, PATH: `${bin}:${path.dirname(process.execPath)}:/usr/bin:/bin` };
+  return { root, storeDir, out, state, args, env, run: () => spawnSync(process.execPath, args, { encoding: "utf8", env }), brief: () => JSON.parse(readFileSync(out, "utf8")) };
+}
+
 const roots = [];
 after(() => { for (const root of roots) rmSync(root, { recursive: true, force: true }); });
 const ok = (run) => assert.equal(run.status, 0, `collect failed: ${run.stderr}`);
 const byId = (brief) => JSON.stringify(brief.lanes);
+const deadPid = () => Number(spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], { encoding: "utf8" }).stdout);
 
 test("ready for judgment only with a passing Result for the current head and a green PR", () => {
   const w = world();
@@ -85,6 +120,54 @@ test("green PR with no Result card is Unknown, not Ready", () => {
   assert.equal(w.item().needs_thomas, false);
 });
 
+test("review 1: unrelated evidence never yields Ready (item ids, approved Plan ref, exact evidence ids, shapes)", () => {
+  const otherPlan = { ...plan, item_id: "item-2" };
+  const cases = [
+    ["approved Plan ref of another Plan", { plan, result: result({ approved_plan_ref: offerRef({ ...plan, outcome: "something else" }) }) }, /Result's approved Plan ref does not match the joined Plan/],
+    ["Result for another item", { plan, result: result({ item_id: "item-2" }) }, /cards are not all for item-1/],
+    ["Plan for another item", { plan: otherPlan, result: result({}, otherPlan) }, /cards are not all for item-1/],
+    ["an extra evidence row", { plan, result: result({ verified: [{ id: "e1", status: "pass" }, { id: "e2", status: "pass" }, { id: "e3", status: "pass" }] }) }, /evidence ids do not match the Plan/],
+    ["a promised row left out", { plan, result: result({ verified: [{ id: "e1", status: "pass" }] }) }, /evidence ids do not match the Plan/],
+    ["a row without an id", { plan, result: result({ verified: [{ id: "e1", status: "pass" }, { status: "pass" }] }) }, /Result card malformed/],
+    ["no verified rows array", { plan, result: result({ verified: "all good" }) }, /Result card malformed/],
+    ["a Plan without evidence", { plan: { item_id: "item-1" }, result: result({}, { item_id: "item-1" }) }, /Plan card malformed/],
+  ];
+  for (const [name, cards, why] of cases) {
+    const w = world({ cards });
+    ok(w.run());
+    assert.equal(w.item().assessment, "Unknown when checked", name);
+    assert.match(w.item().why, why, name);
+  }
+  const pinned = world({ cards: { plan, result: result({ approved_plan_ref: "sha256:feedbeef" }) }, extra: { plan_ref_sha: "feedbeef" } });
+  ok(pinned.run());
+  assert.equal(pinned.item().assessment, "Ready for judgment when checked", "an explicit plan_ref_sha replaces the computed ref");
+});
+
+test("review 2: Ready needs merge state CLEAN; BLOCKED, BEHIND and DIRTY hold; UNKNOWN, UNSTABLE or missing are Unknown", () => {
+  const cases = [
+    ["BLOCKED", "Hold", /GitHub blocks the merge/], ["BEHIND", "Hold", /behind its base branch/], ["DIRTY", "Hold", /merge conflicts/],
+    ["UNKNOWN", "Unknown", /merge state UNKNOWN: not confirmed clean/], ["UNSTABLE", "Unknown", /merge state UNSTABLE: not confirmed clean/],
+    [null, "Unknown", /merge state missing: not confirmed clean/],
+  ];
+  for (const [merge, assessment, why] of cases) {
+    const w = world({ gh: { "o/r#1": pr({ merge }) } });
+    ok(w.run());
+    assert.equal(w.item().assessment, `${assessment} when checked`, String(merge));
+    assert.match(w.item().why, why, String(merge));
+  }
+});
+
+test("review 3: GitHub reads must agree: a head that moved between reads, or a thread page without hasNextPage false, is Unknown", () => {
+  const moved = world({ gh: { "o/r#1": pr({ threadsHead: "d".repeat(40) }) } });
+  ok(moved.run());
+  assert.equal(moved.item().assessment, "Unknown when checked");
+  assert.match(moved.item().why, /PR head changed between reads/);
+  const noPage = world({ gh: { "o/r#1": pr({ pageInfo: {} }) } });
+  ok(noPage.run());
+  assert.equal(noPage.item().assessment, "Unknown when checked");
+  assert.match(noPage.item().why, /review threads not fully read/);
+});
+
 test("hold on an unresolved review thread even when CI is green and every evidence row passes", () => {
   const w = world({ gh: { "o/r#1": pr({ unresolved: 1 }) } });
   ok(w.run());
@@ -93,10 +176,10 @@ test("hold on an unresolved review thread even when CI is green and every eviden
 });
 
 test("hold plus the gap on a failing or missing evidence row, and on a draft", () => {
-  const w = world({ cards: { plan, result: result({ verified: [{ id: "e1", status: "fail" }] }) }, gh: { "o/r#1": pr({ draft: true, checks: [] }) } });
+  const w = world({ cards: { plan, result: result({ verified: [{ id: "e1", status: "fail" }, { id: "e2", status: "missing" }] }) }, gh: { "o/r#1": pr({ draft: true, checks: [] }) } });
   ok(w.run());
   assert.equal(w.item().assessment, "Hold when checked");
-  assert.match(w.item().why, /draft; evidence e1: fail; evidence e2: missing \(no Result row\)\. Gaps: no checks reported/);
+  assert.match(w.item().why, /draft; evidence e1: fail; evidence e2: missing\. Gaps: no checks reported/);
 });
 
 test("unknown on a skipped check or no checks at all", () => {
@@ -120,14 +203,14 @@ test("unknown when a card is unreadable", () => {
 });
 
 test("unknown when gh fails, never zero findings", () => {
-  const w = world({ gh: { "o/r#1": { error: "HTTP 502: Bad Gateway" } } });
+  const w = world({ gh: { "o/r#1": { error: "gh-failed" } } });
   ok(w.run());
   const item = w.item();
   assert.equal(item.assessment, "Unknown when checked");
   assert.match(item.why, /GitHub not read: review threads and checks not checked/);
   assert.doesNotMatch(item.why, /\b0 unresolved/);
   assert.deepEqual({ ok: w.brief().coverage.github.ok, lastOk: w.brief().coverage.github.lastOk }, { ok: false, lastOk: null });
-  assert.match(w.brief().coverage.github.error, /HTTP 502/);
+  assert.match(w.brief().coverage.github.error, /gh-failed/);
 });
 
 test("a head change makes the evidence stale: flagged, recorded, and Unknown", () => {
@@ -147,18 +230,18 @@ test("cursor advances and a rerun adds no duplicate changes", () => {
   const w = world({ workers: { "wkr-1": { state: "working", line: "starting", updated: "2026-12-03T07:50:00.000Z" } } });
   ok(w.run()); // baseline
   assert.equal(JSON.parse(readFileSync(path.join(w.state, "cursors.json"), "utf8")).workstreams.after, 1);
-  w.set("workstreams.json", { events: [
-    { sequence: 1, workstreamId: "ws-x", revision: 1, records: [{ type: "workstream.created" }] },
+  w.events([
+    created,
     { sequence: 2, workstreamId: "ws-x", revision: 2, records: [{ type: "checkpoint.recorded" }], recordedAt: "2026-12-03T07:55:00.000Z" },
     { sequence: 3, workstreamId: "ws-other", revision: 5, records: [{ type: "session.associated" }, { type: "title.set" }] },
-  ] });
+  ]);
   w.worker("wkr-1", { state: "done", line: "finished", updated: "2026-12-03T07:58:00.000Z" });
   ok(w.run());
   const first = w.brief();
   assert.equal(JSON.parse(readFileSync(path.join(w.state, "cursors.json"), "utf8")).workstreams.after, 3);
   assert.equal(first.unassigned_activity_count, 3); // two unjoined records + one Worker change
   assert.deepEqual(w.item().what_changed.filter((line) => line.includes("workstream ws-x")), ["2026-12-03T07:55:00.000Z workstream ws-x: checkpoint.recorded (rev 2)"]);
-  assert.deepEqual(w.item("workers", "wkr-1").what_changed, ["2026-12-03T07:58:00.000Z working → done: finished"]);
+  assert.deepEqual(w.item("workers", "wkr-1").what_changed, ["2026-12-03T07:58:00.000Z working → done"]);
   ok(w.run());
   assert.equal(byId(w.brief()), byId(first));
   assert.equal(w.brief().unassigned_activity_count, 3);
@@ -168,21 +251,54 @@ test("replay across a restart that lost the cursors: two reruns add no duplicate
   const w = world({ workers: { "wkr-1": { state: "working", line: "starting", updated: "2026-12-03T07:50:00.000Z" } } });
   ok(w.run());
   const saved = readFileSync(path.join(w.state, "cursors.json"));
-  w.set("workstreams.json", { events: [
-    { sequence: 1, workstreamId: "ws-x", revision: 1, records: [{ type: "workstream.created" }] },
-    { sequence: 2, workstreamId: "ws-other", revision: 3, records: [{ type: "title.set" }] },
-  ] });
+  w.events([created, { sequence: 2, workstreamId: "ws-other", revision: 3, records: [{ type: "title.set" }] }]);
   w.worker("wkr-1", { state: "done", line: "finished", updated: "2026-12-03T07:58:00.000Z" });
   w.set("gh.json", { "o/r#1": pr({ head: "c".repeat(40) }) });
   ok(w.run());
   const expected = byId(w.brief());
-  writeFileSync(path.join(w.state, "cursors.json"), saved); // the pass died after publishing, before saving cursors
+  writeFileSync(path.join(w.state, "cursors.json"), saved); // the pass died before its cursors landed
   ok(w.run());
   assert.equal(byId(w.brief()), expected);
   ok(w.run());
   assert.equal(byId(w.brief()), expected);
   assert.equal(w.brief().unassigned_activity_count, 2);
   assert.equal(w.item().what_changed.filter((line) => line.includes("head aaaaaaa → ccccccc")).length, 1);
+});
+
+test("review 6: a brief lost after the cursors landed is rebuilt from them without duplicates", () => {
+  const w = world();
+  ok(w.run());
+  const stale = readFileSync(w.out);
+  w.events([created, { sequence: 2, workstreamId: "ws-x", revision: 2, records: [{ type: "checkpoint.recorded" }], recordedAt: "2026-12-03T07:55:00.000Z" }]);
+  ok(w.run());
+  const expected = byId(w.brief());
+  writeFileSync(w.out, stale); // the pass died after saving cursors, before publishing
+  ok(w.run());
+  assert.equal(byId(w.brief()), expected);
+});
+
+test("review 6: an expired Workstream history stays an unrecoverable gap until --seen", () => {
+  const w = world();
+  ok(w.run()); // cursor at 1
+  w.events([{ sequence: 5, workstreamId: "ws-x", revision: 5, records: [{ type: "title.set" }] }]); // 2-4 expired
+  ok(w.run());
+  ok(w.run());
+  assert.equal(w.brief().coverage.workstreams.ok, false);
+  assert.match(w.brief().coverage.workstreams.error, /unrecoverable gap since sequence 1/);
+  assert.equal(w.item().assessment, "Unknown when checked");
+  assert.match(w.item().why, /Workstream history not fully read/);
+  ok(w.run("--seen"));
+  assert.equal(w.brief().coverage.workstreams.ok, true);
+});
+
+test("review 7: Workstream events are read from the store file without taking or waiting for its lock", () => {
+  const l = live({ holdStoreLock: true, gh: "process.exit(1)" });
+  const started = Date.now();
+  ok(l.run());
+  assert.ok(Date.now() - started < 4000, "must not wait for the store lock");
+  assert.equal(l.brief().coverage.workstreams.ok, true);
+  assert.ok(existsSync(path.join(l.storeDir, ".workstreams.lock")), "someone else's store lock is left alone");
+  assert.equal(JSON.parse(readFileSync(path.join(l.state, "cursors.json"), "utf8")).workstreams.after, 1);
 });
 
 test("possibly stale Worker: working with no update for more than 2 h", () => {
@@ -215,27 +331,77 @@ test("the lock prevents an overlapping pass", () => {
   const blocked = w.run();
   assert.equal(blocked.status, 75);
   assert.equal(existsSync(w.out), false);
-  const dead = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], { encoding: "utf8" }).stdout;
-  writeFileSync(path.join(w.state, "collect.lock"), dead); // a crashed holder
+  writeFileSync(path.join(w.state, "collect.lock"), String(deadPid())); // a crashed holder
   ok(w.run());
   assert.equal(existsSync(path.join(w.state, "collect.lock")), false);
 });
 
-test("no comment bodies, payloads or prompts reach the brief or the cursors", () => {
-  const w = world({ gh: { "o/r#1": pr({ comments: [human("2026-12-02T10:00:00Z", "alice", { body: "SECRET-BODY-1" })] }) } });
+test("review 5: the lock never evicts a live owner, however old its lock", () => {
+  const w = world();
+  mkdirSync(w.state, { recursive: true });
+  const lock = path.join(w.state, "collect.lock");
+  writeFileSync(lock, `${process.pid} live-owner-token`);
+  const old = new Date(Date.now() - 6 * 3600_000);
+  utimesSync(lock, old, old);
+  assert.equal(w.run().status, 75);
+  assert.equal(readFileSync(lock, "utf8"), `${process.pid} live-owner-token`);
+});
+
+test("review 5: two recoverers of a dead lock cannot both win", async () => {
+  const { acquireLock } = await import(COLLECT);
+  assert.equal(typeof acquireLock, "function", "acquireLock is exported for this test");
+  const dir = mkdtempSync(path.join(tmpdir(), "cockpit-brief-lock-"));
+  roots.push(dir);
+  const lock = path.join(dir, "collect.lock");
+  writeFileSync(lock, `${deadPid()} dead-token`);
+  let inner;
+  // Recoverer A has judged the lock stale; before it evicts, recoverer B evicts it and takes the lock.
+  const outer = acquireLock(lock, { beforeEvict: () => { inner = acquireLock(lock); } });
+  assert.match(String(inner), /^[0-9a-f]{32}$/, "B takes the dead lock");
+  assert.equal(outer, null, "A must not evict B's fresh lock");
+  assert.equal(readFileSync(lock, "utf8"), `${process.pid} ${inner}`);
+  assert.deepEqual(readdirSync(dir), ["collect.lock"]);
+});
+
+test("review 5: SIGTERM mid-pass still releases the lock", async () => {
+  const l = live({ gh: "setTimeout(() => process.exit(1), 1500);" });
+  const child = spawn(process.execPath, l.args, { env: l.env, stdio: "ignore" });
+  const lock = path.join(l.state, "collect.lock");
+  for (let i = 0; i < 100 && !existsSync(lock); i++) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.ok(existsSync(lock), "the pass holds its lock");
+  child.kill("SIGTERM");
+  await new Promise((resolve) => child.once("exit", resolve));
+  assert.equal(existsSync(lock), false);
+});
+
+test("review 4: no free text leaves the collector: comment bodies, payloads, Worker lines, check URLs, subprocess errors", () => {
+  const failing = [
+    { __typename: "CheckRun", name: "e2e", status: "COMPLETED", conclusion: "FAILURE", detailsUrl: "https://github.com/o/r/actions/runs/77/job/88?token=SECRET-QUERY#SECRET-FRAGMENT" },
+    { __typename: "StatusContext", context: "deploy", state: "FAILURE", targetUrl: "https://ci.example/run?SECRET-URL" },
+  ];
+  const w = world({
+    gh: { "o/r#1": pr({ checks: [...GREEN, ...failing], comments: [human("2026-12-02T10:00:00Z", "alice", { body: "SECRET-BODY-1" })] }) },
+    workers: { "wkr-1": { state: "working", line: "SECRET-LINE-1", updated: "2026-12-03T07:50:00.000Z" } },
+  });
   ok(w.run());
-  w.set("gh.json", { "o/r#1": pr({ comments: [
+  w.set("gh.json", { "o/r#1": pr({ checks: [...GREEN, ...failing], comments: [
     human("2026-12-02T10:00:00Z", "alice", { body: "SECRET-BODY-1" }),
     human("2026-12-03T07:00:00Z", "bob", { body: "SECRET-BODY-2" }),
     { createdAt: "2026-12-03T07:10:00Z", author: { __typename: "Bot", login: "copilot" }, body: "SECRET-BODY-3" },
   ] }) });
-  w.set("workstreams.json", { events: [
-    { sequence: 1, workstreamId: "ws-x", revision: 1, records: [{ type: "workstream.created" }] },
-    { sequence: 2, workstreamId: "ws-x", revision: 2, records: [{ type: "checkpoint.recorded", payload: { nextSessionPrompt: "SECRET-PROMPT" } }] },
-  ] });
+  w.events([created, { sequence: 2, workstreamId: "ws-x", revision: 2, records: [{ type: "checkpoint.recorded", payload: { nextSessionPrompt: "SECRET-PROMPT" } }] }]);
+  w.worker("wkr-1", { state: "done", line: "SECRET-LINE-2", updated: "2026-12-03T07:58:00.000Z" });
   ok(w.run());
   assert.ok(w.item().what_changed.some((line) => line.includes("1 new human comment(s) by bob")));
+  assert.deepEqual(w.item().evidence_links, ["https://github.com/o/r/pull/1", "https://github.com/o/r/actions/runs/77/job/88"]);
+  assert.match(w.item().why, /2 failing check\(s\): e2e, deploy/);
   for (const file of [w.out, path.join(w.state, "cursors.json")]) assert.doesNotMatch(readFileSync(file, "utf8"), /SECRET-/);
+
+  const l = live({ workers: { "wkr-2": { state: "working", line: "SECRET-LINE-3", updated: "2026-12-03T05:00:00.000Z" } },
+    gh: "process.stderr.write('error: token ghp_SECRETSTDERRSECRETSTDERR1234 SECRET-STDERR\\n'); process.exit(1);" });
+  ok(l.run());
+  assert.match(l.brief().coverage.github.error, /^o\/r#1: gh-failed$/);
+  for (const file of [l.out, path.join(l.state, "cursors.json")]) assert.doesNotMatch(readFileSync(file, "utf8"), /SECRET/);
 });
 
 test("enrollment is validated at the boundary", () => {
@@ -244,4 +410,3 @@ test("enrollment is validated at the boundary", () => {
   assert.equal(run.status, 1);
   assert.match(run.stderr, /enrollment entry 0 needs/);
 });
-
