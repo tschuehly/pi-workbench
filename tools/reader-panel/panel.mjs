@@ -3,9 +3,9 @@
 //   prepare <page.html|url> --out DIR [--no-screenshots]  → page text keyed by atl-key, screenshots, 12 prompts, manifest
 //   aggregate DIR [--min 2]                               → validated reads merged into report.md and report.html
 // The lead launches the reads in between (README.md, "Run the panel").
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { modelFamily } from "../../packages/pi-execution-adapter/src/model-family.js";
@@ -17,7 +17,9 @@ export const PERSONAS = ["tired-engineer", "adhd-engineer", "context-switcher", 
 export const MODELS = [
   { slot: "sol", model: "openai/gpt-6.2-sol" },
   { slot: "opus", model: "anthropic/claude-opus-5-5" },
-  { slot: "third", model: "meta/muse-ember-1.0", fallbacks: ["xai-auth/grok-4.7", "antigravity-acp/gemini-4-argon"] },
+  // Luna last: the owner accepted it as the third slot when no third family is available (decision A23); the report
+  // then says only 2 families were covered and marks the panel incomplete.
+  { slot: "third", model: "meta/muse-ember-1.0", fallbacks: ["xai-auth/grok-4.7", "antigravity-acp/gemini-4-argon", "openai/gpt-6-luna"] },
 ];
 export const familyOf = (id) => { const [p, ...m] = String(id).split("/"); return modelFamily(p, m.join("/")) ?? "unknown"; };
 
@@ -54,17 +56,18 @@ export function extractBlocks(html) {
       if (i >= 0) stack.splice(i);
       continue;
     }
-    if (VOID.has(name) || attrs.trimEnd().endsWith("/")) { if (name === "img" && attr(attrs, "alt")) owner().text += ` [image: ${attr(attrs, "alt")}] `; continue; }
     const parent = stack.findLast((f) => f.block)?.block;
     const locked = (stack.at(-1)?.locked ?? false) || /(^|\s)loop-card(\s|$)/.test(attr(attrs, "class") ?? "") || hasAttr(attrs, "data-reader-lock");
     const own = attr(attrs, "atl-key");
+    const alt = name === "img" && attr(attrs, "alt") ? ` [image: ${attr(attrs, "alt")}] ` : "";
     let block;
     if (own !== undefined) {
-      block = { key: parent ? `${parent.key}/${own}` : own, text: "", locked };
+      block = { key: parent ? `${parent.key}/${own}` : own, text: alt, locked };
       const decide = attr(attrs, "atl-decide");
       if (decide) block.decide = { options: decide.split("|").map((s) => s.trim()), rec: attr(attrs, "atl-rec") ?? null };
       blocks.push(block);
-    }
+    } else if (alt) owner().text += alt;
+    if (VOID.has(name) || attrs.trimEnd().endsWith("/")) continue; // a keyed <img> is a block of its own, with no children
     stack.push({ tag: name, block, locked });
   }
   for (const b of blocks) b.text = tidy(b.text);
@@ -102,17 +105,25 @@ function screenshots(url, dir) {
 const SCHEMA_TEXT = readFileSync(path.join(HERE, "prompts", "reader.md"), "utf8");
 const persona = (id) => readFileSync(path.join(HERE, "prompts", `${id}.md`), "utf8").trim();
 
-export function readerPrompt({ personaId, model, text, shots, output, decisions }) {
+export function readerPrompt({ personaId, model, text, shots, output, decisions, runId }) {
   const shotLines = shots.length ? shots.map((s) => `- ${s.label}: ${s.path}`).join("\n") : "- (none: judge from the text alone)";
   const vals = {
-    persona: persona(personaId), personaId, model, output, screenshots: shotLines, page: text,
+    persona: persona(personaId), personaId, model, output, runId, screenshots: shotLines, page: text,
     decisions: decisions.map((b) => `- ${b.key}: ${b.decide.options.map((o) => `"${o}"`).join(", ")}`).join("\n") || "- (none)",
   };
   // One pass with a function: "$&" or "{{output}}" inside the Page's text stays literal.
   return SCHEMA_TEXT.replace(/\{\{(\w+)\}\}/g, (m, k) => vals[k] ?? m);
 }
 
-export async function prepare(target, out, { shots = true } = {}) {
+// What prepare writes into its output directory; --force removes only these (and reads/).
+const OWNED = ["blocks.json", "page.txt", "manifest.json", "report.json", "report.md", "report.html", "prompts", "reads",
+  ...SHOTS.flatMap(([l]) => [`${l}-first-screen.png`, `${l}-full.png`])];
+
+export async function prepare(target, out, { shots = true, force = false } = {}) {
+  if (existsSync(out) && readdirSync(out).length) {
+    if (!force) throw new Error(`${out} is not empty; its old reads would mix with the new run. Use another --out, or --force to clear what prepare wrote there`);
+    for (const f of OWNED) rmSync(path.join(out, f), { recursive: true, force: true });
+  }
   const isUrl = /^https?:/i.test(target);
   const html = isUrl ? await (await fetch(target)).text() : readFileSync(target, "utf8");
   mkdirSync(path.join(out, "prompts"), { recursive: true });
@@ -126,13 +137,13 @@ export async function prepare(target, out, { shots = true } = {}) {
     catch (e) { shotError = e.message; console.error(`reader-panel: screenshots skipped: ${e.message}`); }
   }
   const decisions = blocks.filter((b) => b.decide);
-  const reads = [];
+  const runId = randomUUID(), reads = [];
   for (const p of PERSONAS) for (const m of MODELS) {
     const id = `${p}--${m.slot}`, output = path.join(out, "reads", `${id}.json`), prompt = path.join(out, "prompts", `${id}.md`);
-    writeFileSync(prompt, readerPrompt({ personaId: p, model: m.model, text, shots: shotList, output, decisions }));
+    writeFileSync(prompt, readerPrompt({ personaId: p, model: m.model, text, shots: shotList, output, decisions, runId }));
     reads.push({ id, persona: p, model: m.model, ...(m.fallbacks && { fallbacks: m.fallbacks }), prompt, output });
   }
-  const manifest = { page: target, pageSha256: createHash("sha256").update(html).digest("hex"), createdAt: new Date().toISOString(), text: path.join(out, "page.txt"), blocks: path.join(out, "blocks.json"), screenshots: shotList, ...(shotError && { screenshotError: shotError }), reads };
+  const manifest = { runId, page: target, pageSha256: createHash("sha256").update(html).digest("hex"), createdAt: new Date().toISOString(), text: path.join(out, "page.txt"), blocks: path.join(out, "blocks.json"), screenshots: shotList, ...(shotError && { screenshotError: shotError }), reads };
   writeFileSync(path.join(out, "manifest.json"), JSON.stringify(manifest, null, 1));
   return manifest;
 }
@@ -165,41 +176,50 @@ export function validateRead(r, blocks) {
       errs.push(`${at}.options: must list ${labels.map((l) => `"${l}"`).join(", ")} in order, each with "happens"`);
   });
   for (const k of decisionKeys.keys()) if (!seen.has(k)) errs.push(`decisions: ${k} not answered`);
-  r.confusing.forEach((c, i) => { for (const f of ["key", "quote", "why", "rewrite", "example"]) if (!isStr(c?.[f])) errs.push(`confusing[${i}].${f}: missing or not a string`); });
+  r.confusing.forEach((c, i) => {
+    for (const f of ["key", "quote", "why"]) if (!isStr(c?.[f])) errs.push(`confusing[${i}].${f}: missing or not a string`);
+    // Either a rewrite with its example, or no rewrite and the fact the page is missing.
+    if (c?.rewrite === null) { if (!isStr(c.needs)) errs.push(`confusing[${i}].needs: required when rewrite is null`); }
+    else for (const f of ["rewrite", "example"]) if (!isStr(c?.[f])) errs.push(`confusing[${i}].${f}: missing or not a string`);
+  });
   return errs;
 }
 
 // Numbers, dates, versions and SHAs: any token holding a digit ("11", "V40", "86a39ed", "4333").
 const facts = (s) => (norm(s).match(/[A-Za-z]*\d[\w.:/-]*/g) ?? []).map((t) => t.replace(/[.:/-]+$/, ""));
-const refs = (s) => norm(s).match(/#\d+|\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b/g) ?? [];
 
 /**
- * Why a confusing spot's rewrite is not wording-only (null when it is). The panel may change wording and examples,
- * never facts, option labels, Keys or card content.
+ * Checks one finding. `problem` rejects its rewrite: the quote is not in the block, an option label changed, or the
+ * block is card content. `warnings` only annotate the rewrite: a number or id that changed. Neither proves the
+ * rewrite keeps the meaning; the report says so.
  */
-export function wordingProblem(spot, block, blocks, pageAll) {
-  if (!block) return `unknown atl-key ${spot.key}`;
-  if (block.locked) return "card content is not the panel's to rewrite";
-  const quote = squash(spot.quote), rewrite = squash(spot.rewrite), own = squash(block.text);
-  if (!quote || !own.includes(quote)) return "quote is not in this block's text";
-  if (rewrite === quote) return "rewrite repeats the quote";
+export function checkFinding(spot, block, blocks) {
+  const warnings = [];
+  if (!block) return { problem: `unknown atl-key ${spot.key}`, warnings };
+  const quote = squash(spot.quote), own = squash(block.text);
+  if (!quote || !own.includes(quote)) return { problem: "quote is not in this block's text", warnings };
+  if (spot.rewrite === null) return { problem: null, warnings };
+  if (block.locked) return { problem: "card content is not the panel's to rewrite", warnings };
+  const rewrite = squash(spot.rewrite);
+  if (rewrite === quote) return { problem: "rewrite repeats the quote", warnings };
   const labels = blocks.filter((b) => b.decide && (b.key === block.key || block.key.startsWith(`${b.key}/`) || b.key.startsWith(`${block.key}/`))).flatMap((b) => b.decide.options);
-  for (const l of labels) if (quote.includes(squash(l)) && !rewrite.includes(squash(l))) return `option label "${l}" changed`;
+  for (const l of labels) if (quote.includes(squash(l)) && !rewrite.includes(squash(l))) return { problem: `option label "${l}" changed`, warnings };
   const have = new Set(facts(block.text)), keep = new Set(facts(spot.rewrite));
-  for (const f of facts(spot.quote)) if (!keep.has(f)) return `number or id "${f}" dropped or changed`;
-  for (const f of keep) if (!have.has(f)) return `number or id "${f}" is not on the Page here`;
-  const all = norm(pageAll);
-  for (const r of refs(spot.example)) if (!all.includes(r)) return `example names "${r}", which is not on the Page`;
-  return null;
+  for (const f of new Set(facts(spot.quote))) if (!keep.has(f)) warnings.push(`"${f}" is in the quote but not in the rewrite`);
+  for (const f of keep) if (!have.has(f)) warnings.push(`"${f}" is in the rewrite but not in this block`);
+  return { problem: null, warnings };
 }
 
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 
-/** Merge reader outputs: a block is flagged when at least `min` reads mark it confusing or rate its Decision ≤2. */
+/**
+ * Merge reader outputs. A block counts a read when that read marks it confusing or rates its Decision ≤2. Flagged:
+ * a strict majority of valid reads; optional review: at least `min` reads but no majority. Both ranked by agreement.
+ * Incomplete: fewer than 3 model families among valid reads, or any read missing or invalid.
+ */
 export function aggregate(blocks, reads, { min = 2 } = {}) {
   const byKey = new Map(blocks.map((b) => [b.key, b]));
-  const pageAll = blocks.map((b) => b.text).join("\n");
-  const rejected = [], valid = [], spots = new Map();
+  const rejected = [], ignored = [], valid = [], spots = new Map();
   for (const { id, data, error } of reads) {
     const errs = error ? [error] : validateRead(data, blocks);
     if (errs.length) { rejected.push({ id, errors: errs }); continue; }
@@ -207,63 +227,101 @@ export function aggregate(blocks, reads, { min = 2 } = {}) {
     const hit = (key, entry) => { if (!spots.has(key)) spots.set(key, new Map()); const m = spots.get(key); if (!m.has(id)) m.set(id, { id, persona: data.persona, model: data.model, low: [], confusing: [] }); entry(m.get(id)); };
     for (const d of data.decisions) if (d.confidence <= 2) hit(d.key, (e) => e.low.push(d));
     for (const c of data.confusing) {
-      if (!byKey.has(c.key)) { rejected.push({ id, errors: [`spot ignored: unknown key ${JSON.stringify(c.key)}`] }); continue; }
-      const problem = wordingProblem(c, byKey.get(c.key), blocks, pageAll);
-      hit(c.key, (e) => e.confusing.push({ ...c, problem }));
+      if (!byKey.has(c.key)) { ignored.push({ id, why: `unknown key ${JSON.stringify(c.key)}` }); continue; }
+      hit(c.key, (e) => e.confusing.push({ ...c, ...checkFinding(c, byKey.get(c.key), blocks) }));
     }
   }
-  const flagged = [];
+  const blocksOut = [];
   for (const [key, m] of spots) {
     const readers = [...m.values()];
-    if (readers.length < min) continue;
-    const ok = readers.flatMap((r) => r.confusing.filter((c) => !c.problem).map((c) => ({ ...c, by: r.id })));
-    // The quote most readers stumbled on wins; among its rewrites the shortest, then by reader id.
+    if (readers.length < min && readers.length * 2 <= valid.length) continue;
+    const all = readers.flatMap((r) => r.confusing.map((c) => ({ ...c, by: r.id })));
+    const ok = all.filter((c) => !c.problem && c.rewrite !== null);
+    // The quote most readers stumbled on wins; among its rewrites the fewest warnings, then the shortest, then by id.
     const votes = new Map(); for (const c of ok) votes.set(norm(c.quote), (votes.get(norm(c.quote)) ?? 0) + 1);
-    const best = ok.sort((a, b) => votes.get(norm(b.quote)) - votes.get(norm(a.quote)) || norm(a.rewrite).length - norm(b.rewrite).length || a.by.localeCompare(b.by))[0] ?? null;
-    flagged.push({
-      key, count: readers.length,
+    const best = ok.sort((a, b) => votes.get(norm(b.quote)) - votes.get(norm(a.quote)) || a.warnings.length - b.warnings.length || norm(a.rewrite).length - norm(b.rewrite).length || a.by.localeCompare(b.by))[0] ?? null;
+    blocksOut.push({
+      key, count: readers.length, locked: byKey.get(key).locked,
       readers: readers.map((r) => ({ id: r.id, persona: r.persona, model: r.model, family: familyOf(r.model), confusing: r.confusing.length, lowConfidence: r.low.map((d) => d.confidence) })),
-      best, rejectedRewrites: readers.flatMap((r) => r.confusing.filter((c) => c.problem).map((c) => ({ by: r.id, problem: c.problem }))),
+      best, needs: all.filter((c) => c.rewrite === null && !c.problem).map((c) => ({ by: c.by, quote: c.quote, needs: c.needs })),
+      rejectedRewrites: all.filter((c) => c.problem).map((c) => ({ by: c.by, problem: c.problem })),
     });
   }
   const order = new Map(blocks.map((b, i) => [b.key, i]));
-  flagged.sort((a, b) => b.count - a.count || order.get(a.key) - order.get(b.key));
-  return { min, reads: reads.length, valid: valid.map((v) => ({ id: v.id, persona: v.persona, model: v.model, family: familyOf(v.model), needsYouFirst: v.needsYouFirst })), rejected, flagged };
+  blocksOut.sort((a, b) => b.count - a.count || order.get(a.key) - order.get(b.key));
+  const families = [...new Set(valid.map((v) => familyOf(v.model)))];
+  const incomplete = [
+    ...(families.length < 3 ? [`${families.length} model famil${families.length === 1 ? "y" : "ies"}, 3 wanted`] : []),
+    ...(rejected.length ? [`${rejected.length} of ${reads.length} reads missing or invalid`] : []),
+  ];
+  return {
+    min, reads: reads.length, families, incomplete,
+    valid: valid.map((v) => ({ id: v.id, persona: v.persona, model: v.model, family: familyOf(v.model), needsYouFirst: v.needsYouFirst })),
+    rejected, ignored,
+    flagged: blocksOut.filter((f) => f.count * 2 > valid.length),
+    optional: blocksOut.filter((f) => f.count * 2 <= valid.length),
+  };
 }
 
 const who = (f) => f.readers.map((r) => `${r.persona} (${r.model}${r.lowConfidence.length ? `, confidence ${r.lowConfidence.join("/")}` : ""})`).join("; ");
+export const coverage = (res) => `${res.families.length} famil${res.families.length === 1 ? "y" : "ies"}: ${res.families.join(", ") || "none"}; ${res.incomplete.length ? `incomplete (${res.incomplete.join("; ")})` : "complete"}`;
+const SUGGEST = "Suggested wording (check it keeps the facts)";
+
+function blockMarkdown(f) {
+  const lines = [`### ${f.key}: ${f.count} readers`, "", `Flagged by: ${who(f)}`, ""];
+  if (f.best) lines.push(`- Quote: "${f.best.quote}"`, `- Why: ${f.best.why}`, `- ${SUGGEST}: ${f.best.rewrite}`, ...(f.best.warnings.length ? [`- Check: ${f.best.warnings.join("; ")}`] : []), `- Example: ${f.best.example}`, `- From: ${f.best.by}`, "");
+  else lines.push(`- No suggested wording${f.locked ? " (card content)" : " passed the quote and label checks"}.`, "");
+  for (const n of f.needs) lines.push(`- Missing information (${n.by}): ${n.needs} — on "${n.quote}"`);
+  if (f.needs.length) lines.push("");
+  if (f.rejectedRewrites.length) lines.push(`Rejected rewrites: ${f.rejectedRewrites.map((r) => `${r.by} (${r.problem})`).join("; ")}`, "");
+  return lines;
+}
 
 export function reportMarkdown(res) {
-  const lines = [`# Reader panel`, "", `${res.flagged.length} block(s) flagged by at least ${res.min} of ${res.valid.length} valid reads (${res.reads} launched).`, ""];
-  for (const f of res.flagged) {
-    lines.push(`## ${f.key}: ${f.count} readers`, "", `Flagged by: ${who(f)}`, "");
-    if (f.best) lines.push(`- Quote: "${f.best.quote}"`, `- Why: ${f.best.why}`, `- Rewrite: ${f.best.rewrite}`, `- Example: ${f.best.example}`, `- From: ${f.best.by}`, "");
-    else lines.push("- No wording-only rewrite passed the check.", "");
-    if (f.rejectedRewrites.length) lines.push(`Rejected rewrites: ${f.rejectedRewrites.map((r) => `${r.by} (${r.problem})`).join("; ")}`, "");
-  }
+  const lines = [`# Reader panel`, "", `Families covered: ${coverage(res)}.`, "",
+    `${res.flagged.length} block(s) flagged by a majority of ${res.valid.length} valid reads (${res.reads} launched); ${res.optional.length} more for optional review.`,
+    "", "Rewrites are suggestions from the readers; nothing here checks that they keep the meaning.", "", "## Flagged", ""];
+  for (const f of res.flagged) lines.push(...blockMarkdown(f));
+  lines.push(`## Optional review (at least ${res.min} reads, no majority)`, "");
+  for (const f of res.optional) lines.push(...blockMarkdown(f));
   lines.push("## What needs you first, per reader", "", ...res.valid.map((v) => `- ${v.id} (${v.model}): ${v.needsYouFirst}`), "");
-  if (res.rejected.length) lines.push("## Rejected", "", ...res.rejected.map((r) => `- ${r.id}: ${r.errors.join("; ")}`), "");
+  if (res.rejected.length) lines.push("## Rejected reads", "", ...res.rejected.map((r) => `- ${r.id}: ${r.errors.join("; ")}`), "");
+  if (res.ignored.length) lines.push("## Ignored findings", "", ...res.ignored.map((r) => `- ${r.id}: ${r.why}`), "");
   return lines.join("\n");
 }
 
 /** A folded section to paste into the Page. */
 export function reportHtml(res) {
-  const items = res.flagged.map((f) => `<li atl-key="${esc(f.key.replace(/\//g, "-"))}"><strong>${esc(f.key)}</strong>: ${f.count} readers (${esc(who(f))})${f.best
-    ? `<br>Hard to read: “${esc(f.best.quote)}”<br>Simpler: ${esc(f.best.rewrite)}<br>Example: ${esc(f.best.example)}`
-    : "<br>No wording-only rewrite passed the check."}</li>`).join("\n");
-  return `<section atl-key="reader-panel"><details><summary>Reader panel: ${res.flagged.length} hard-to-read block(s), ${res.valid.length} of ${res.reads} reads</summary>
+  const item = (f) => `<li atl-key="${esc(f.key.replace(/\//g, "-"))}"><strong>${esc(f.key)}</strong>: ${f.count} readers (${esc(who(f))})${f.best
+    ? `<br>Hard to read: “${esc(f.best.quote)}”<br>${SUGGEST}: ${esc(f.best.rewrite)}${f.best.warnings.length ? `<br>Check: ${esc(f.best.warnings.join("; "))}` : ""}<br>Example: ${esc(f.best.example)}`
+    : `<br>No suggested wording${f.locked ? " (card content)" : ""}.`}${f.needs.map((n) => `<br>Missing information: ${esc(n.needs)}`).join("")}</li>`;
+  return `<section atl-key="reader-panel"><details><summary>Reader panel: ${res.flagged.length} hard-to-read block(s), ${res.optional.length} optional, ${res.valid.length} of ${res.reads} reads; ${esc(coverage(res))}</summary>
 <ul>
-${items || "<li>No block was flagged.</li>"}
-</ul></details></section>\n`;
+${res.flagged.map(item).join("\n") || "<li>No block was flagged by a majority.</li>"}
+</ul>${res.optional.length ? `<p>Optional review</p>\n<ul>\n${res.optional.map(item).join("\n")}\n</ul>` : ""}</details></section>\n`;
 }
 
+/**
+ * Reads the run directory (paths relative to it, so a moved or copied run works). A read is rejected when its file is
+ * missing or not JSON, when its persona or model is not its manifest slot's (the slot model or a listed fallback), or
+ * when it belongs to another run: its runId differs from the manifest's, or, for a manifest without one, its file is
+ * older than the manifest.
+ */
 export function aggregateDir(dir, opts) {
   const manifest = JSON.parse(readFileSync(path.join(dir, "manifest.json"), "utf8"));
-  const blocks = JSON.parse(readFileSync(manifest.blocks, "utf8"));
-  const reads = manifest.reads.map(({ id, output }) => {
+  const blocks = JSON.parse(readFileSync(path.join(dir, "blocks.json"), "utf8"));
+  const made = Date.parse(manifest.createdAt);
+  const reads = manifest.reads.map((slot) => {
+    const { id } = slot, output = path.join(dir, "reads", `${id}.json`);
     if (!existsSync(output)) return { id, error: "no output file" };
     const raw = readFileSync(output, "utf8").trim().replace(/^```(?:json)?\s*|\s*```$/g, "");
-    try { return { id, data: JSON.parse(raw) }; } catch (e) { return { id, error: `not JSON: ${e.message}` }; }
+    let data;
+    try { data = JSON.parse(raw); } catch (e) { return { id, error: `not JSON: ${e.message}` }; }
+    if (manifest.runId ? data?.runId !== manifest.runId : statSync(output).mtimeMs < made) return { id, error: `stale: from another run (runId ${JSON.stringify(data?.runId)}, manifest ${manifest.runId ?? "has none; file older than manifest"})` };
+    if (data?.persona !== slot.persona) return { id, error: `persona ${JSON.stringify(data?.persona)} is not this slot's ${slot.persona}` };
+    const allowed = [slot.model, ...(slot.fallbacks ?? [])];
+    if (!allowed.includes(data?.model)) return { id, error: `model ${JSON.stringify(data?.model)} is not this slot's (${allowed.join(", ")})` };
+    return { id, data };
   });
   const res = aggregate(blocks, reads, opts);
   writeFileSync(path.join(dir, "report.json"), JSON.stringify(res, null, 1));
@@ -275,14 +333,17 @@ export function aggregateDir(dir, opts) {
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const [cmd, target, ...rest] = process.argv.slice(2);
   const opt = (n) => { const i = rest.indexOf(n); return i >= 0 ? rest[i + 1] : undefined; };
-  if (cmd === "prepare" && target && opt("--out")) {
-    const m = await prepare(target, opt("--out"), { shots: !rest.includes("--no-screenshots") });
-    console.log(`${m.reads.length} prompts, ${m.screenshots.length} screenshots: ${path.join(opt("--out"), "manifest.json")}`);
-  } else if (cmd === "aggregate" && target) {
-    const r = aggregateDir(target, { min: Number(opt("--min") ?? 2) });
-    console.log(`${r.flagged.length} flagged (${r.flagged.map((f) => `${f.key} ×${f.count}`).join(", ") || "none"}); ${r.valid.length}/${r.reads} reads valid; report: ${path.join(target, "report.md")}`);
-  } else {
-    console.error("usage: panel.mjs prepare <page.html|url> --out DIR [--no-screenshots] | panel.mjs aggregate DIR [--min 2]");
-    process.exit(2);
-  }
+  try {
+    if (cmd === "prepare" && target && opt("--out")) {
+      const m = await prepare(target, opt("--out"), { shots: !rest.includes("--no-screenshots"), force: rest.includes("--force") });
+      console.log(`${m.reads.length} prompts, ${m.screenshots.length} screenshots, run ${m.runId}: ${path.join(opt("--out"), "manifest.json")}`);
+    } else if (cmd === "aggregate" && target) {
+      const r = aggregateDir(target, { min: Number(opt("--min") ?? 2) });
+      const list = (l) => l.map((f) => `${f.key} ×${f.count}`).join(", ") || "none";
+      console.log(`${r.flagged.length} flagged (${list(r.flagged)}); ${r.optional.length} optional (${list(r.optional)}); ${r.valid.length}/${r.reads} reads valid; ${coverage(r)}; report: ${path.join(target, "report.md")}`);
+    } else {
+      console.error("usage: panel.mjs prepare <page.html|url> --out DIR [--no-screenshots] [--force] | panel.mjs aggregate DIR [--min 2]");
+      process.exit(2);
+    }
+  } catch (e) { console.error(`reader-panel: ${e.message}`); process.exit(1); }
 }

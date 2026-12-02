@@ -1,9 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import os from "node:os";
 import path from "node:path";
-import { extractBlocks, prepare, aggregate, aggregateDir, validateRead, wordingProblem, reportHtml, familyOf, PERSONAS } from "./panel.mjs";
+// A namespace import, so these tests also run (and fail one by one) against older panel.mjs versions.
+import * as P from "./panel.mjs";
+const { extractBlocks, prepare, aggregate, aggregateDir, validateRead, reportHtml, reportMarkdown, familyOf, PERSONAS } = P;
+const coverage = (r) => P.coverage?.(r) ?? "";
 
 const PAGE = `<!doctype html><html><head><title>Ignored title</title><style>.x{}</style></head><body>
 <header><h1>Your window</h1></header>
@@ -65,18 +69,35 @@ const decisions = (conf = 4) => [
 ];
 const spot = (over = {}) => ({ key: "design/q-places", quote: "Embabel keeps its own pair, as you approved on 2 Dec.", why: "pair?", rewrite: "Embabel keeps its own two review places, as you approved on 2 Dec.", example: "#131 waits while the key fix is ready.", ...over });
 const read = (id, { conf, confusing = [], ...over } = {}) => ({ id, data: { persona: id.split("--")[0], model: "openai/gpt-6.2-sol", needsYouFirst: "Approve the plan.", decisions: decisions(conf), confusing, ...over } });
+const tmp = () => mkdtempSync(path.join(process.env.PI_TMP ?? os.tmpdir(), "reader-panel-test-"));
 
-test("aggregate: a block is flagged at 2 readers, not at 1", () => {
+test("aggregate: a block is flagged at 2 of 2 readers, not at 1", () => {
   const one = aggregate(blocks, [read("a--sol", { confusing: [spot()] }), read("b--sol")]);
   assert.deepEqual(one.flagged, []);
   const two = aggregate(blocks, [read("a--sol", { confusing: [spot()] }), read("b--opus", { confusing: [spot()] })]);
   assert.deepEqual(two.flagged.map((f) => [f.key, f.count]), [["design/q-places", 2]]);
 });
 
+test("aggregate: flagged needs a strict majority of valid reads; 2 reads without one is optional review, ranked by agreement", () => {
+  const five = (n, key) => Array.from({ length: 5 }, (_, i) => i < n);
+  const placesBy = five(3), planBy = five(2), whyBy = five(1);
+  const reads = placesBy.map((_, i) => read(`r${i}--sol`, { confusing: [
+    ...(placesBy[i] ? [spot()] : []),
+    ...(planBy[i] ? [{ key: "plan/change", quote: "Rebase #131 onto master at 86a39ed.", why: "rebase?", rewrite: null, needs: "what a rebase does" }] : []),
+    ...(whyBy[i] ? [{ key: "start/why", quote: "it waited since 17 Nov", why: "?", rewrite: "it has waited since 17 Nov", example: "e" }] : []),
+  ] }));
+  reads.push(read("bad--sol", { conf: 9 }));
+  const res = aggregate(blocks, reads);
+  assert.deepEqual(res.flagged.map((f) => [f.key, f.count]), [["design/q-places", 3]], "3 of 5 valid reads is a majority");
+  assert.deepEqual(res.optional.map((f) => [f.key, f.count]), [["plan/change", 2]], "2 of 5 is optional review");
+  const four = aggregate(blocks, [0, 1, 2, 3].map((i) => read(`r${i}--sol`, { confusing: i < 2 ? [spot()] : [] })));
+  assert.deepEqual([four.flagged.length, four.optional.map((f) => f.key)], [0, ["design/q-places"]], "2 of 4 is no strict majority");
+});
+
 test("aggregate: confidence ≤2 counts as confused, 3 does not, and one reader counts once", () => {
   assert.equal(aggregate(blocks, [read("a--sol", { conf: 2 }), read("b--sol", { conf: 1 })]).flagged.length, 1);
   assert.equal(aggregate(blocks, [read("a--sol", { conf: 3 }), read("b--sol", { conf: 3 })]).flagged.length, 0);
-  assert.equal(aggregate(blocks, [read("a--sol", { conf: 2, confusing: [spot(), spot()] }), read("b--sol")]).flagged.length, 0);
+  assert.equal(aggregate(blocks, [read("a--sol", { conf: 2, confusing: [spot(), spot()] }), read("b--sol"), read("c--sol")]).flagged.length, 0);
   const mixed = aggregate(blocks, [read("a--sol", { conf: 2 }), read("b--opus", { confusing: [spot()] })]).flagged[0];
   assert.deepEqual(mixed.readers.map((r) => [r.id, r.lowConfidence, r.confusing]), [["a--sol", [2], 0], ["b--opus", [], 1]]);
 });
@@ -89,58 +110,144 @@ test("aggregate: schema violations reject the whole read, so it flags nothing", 
     read("d--sol", { confusing: [spot()], decisions: [{ ...decisions()[0], options: [{ option: "Share", happens: "x" }, { option: "Each gets its own pair", happens: "y" }] }, decisions()[1]] }),
     read("e--sol", { confusing: [{ ...spot(), example: undefined }] }),
     { id: "f--sol", error: "not JSON: Unexpected token" },
+    read("h--sol", { confusing: [spot({ rewrite: null })] }),
   ];
-  const res = aggregate(blocks, [...bad, read("g--sol", { confusing: [spot()] })]);
+  const res = aggregate(blocks, [...bad, read("g--sol", { confusing: [spot()] }), read("i--sol")]); // 1 of 2 valid reads: no majority
   assert.deepEqual(res.flagged, []);
-  assert.deepEqual(res.rejected.map((r) => r.id), ["a--sol", "b--sol", "c--sol", "d--sol", "e--sol", "f--sol"]);
+  assert.deepEqual(res.rejected.map((r) => r.id), ["a--sol", "b--sol", "c--sol", "d--sol", "e--sol", "f--sol", "h--sol"]);
   assert.match(validateRead(bad[1].data, blocks).join(), /confidence: not an integer 1-5/);
   assert.match(validateRead(bad[2].data, blocks).join(), /plan not answered/);
   assert.match(validateRead(bad[3].data, blocks).join(), /must list "Share one pair", "Each gets its own pair"/);
+  assert.match(validateRead(bad[6].data, blocks).join(), /needs: required when rewrite is null/);
   assert.deepEqual(validateRead(read("ok--sol", { confusing: [spot()] }).data, blocks), []);
 });
 
-test("aggregate: a rewrite that changes facts, labels or card content is rejected; a wording-only one is kept", () => {
-  const b = byKey("design/q-places"), check = (over, block = b) => wordingProblem(spot(over), block, blocks, blocks.map((x) => x.text).join("\n"));
-  assert.equal(check({}), null);
-  assert.match(check({ rewrite: "Embabel keeps its own pair, as you approved on 3 Dec." }), /"2" dropped or changed/);
-  assert.match(check({ rewrite: "Embabel keeps its own pair of 2 places, as you approved on 2 Dec at 21:00." }), /"21:00" is not on the Page/);
-  assert.equal(check({ quote: "3 · Review places", rewrite: "Question 3: review places" }), null);
-  assert.match(check({ quote: "Embabel keeps its own pair as approved" }), /quote is not in this block's text/);
-  assert.match(check({ quote: "Exposure holds the key (worlds#4333).", rewrite: "Exposure holds the key (worlds#4334)." }), /"4333" dropped or changed/);
-  assert.match(check({ example: "#999 waits." }), /example names "#999"/);
-  const labelled = { ...b, text: `${b.text}\nShare one pair: at most 4 wait.` };
-  assert.match(check({ quote: "Share one pair: at most 4 wait.", rewrite: "Sharing: at most 4 wait." }, labelled), /option label "Share one pair" changed/);
-  assert.match(check({ key: "plan/change", quote: "Rebase #131 onto master at 86a39ed.", rewrite: "Bring #131 up to date with master at 86a39ed." }, byKey("plan/change")), /card content/);
-  assert.match(check({ key: "plan/change", quote: "Rebase #131 onto master at 86a39ed.", rewrite: "Rebase #131 onto master at 86a39ee." }, { ...byKey("plan/change"), locked: false }), /86a39ed/);
+test("fix 1: a changed number only warns beside the rewrite, examples are not checked, and the report calls rewrites suggestions", () => {
+  const changed = spot({ rewrite: "Embabel keeps its own pair, as you approved on 4 Dec.", example: "Round 3 of 3 is used, so 3 more items wait." });
+  const res = aggregate(blocks, [read("a--sol", { confusing: [changed] }), read("b--opus", { model: "anthropic/claude-opus-5-5", confusing: [changed] })]);
+  const best = res.flagged[0]?.best;
+  assert.ok(best, "the rewrite is kept, not rejected");
+  assert.equal(best.rewrite, changed.rewrite);
+  assert.deepEqual(best.warnings, ['"2" is in the quote but not in the rewrite', '"4" is in the rewrite but not in this block']);
+  const md = reportMarkdown(res), html = reportHtml(res);
+  for (const out of [md, html]) {
+    assert.match(out, /Suggested wording \(check it keeps the facts\): Embabel keeps its own pair, as you approved on 4 Dec\./);
+    assert.match(out, /Check: ("|&quot;)2("|&quot;) is in the quote but not in the rewrite/);
+    assert.doesNotMatch(out, /preserv|wording-only|keeps the meaning\b(?! of)/i);
+  }
+  const clean = aggregate(blocks, [read("a--sol", { confusing: [spot({ example: "#999 waits, 7 more after it." })] }), read("b--sol", { confusing: [spot()] })]);
+  assert.deepEqual(clean.flagged[0].best.warnings, [], "numbers in the example are not checked");
 });
 
-test("aggregate: a flagged block keeps its flag when every rewrite is rejected, and the report names who flagged it", () => {
-  const badRewrite = spot({ rewrite: "Embabel keeps 2 places since 5 Dec." });
-  const res = aggregate(blocks, [read("thomas--sol", { confusing: [badRewrite] }), read("tired-engineer--opus", { model: "anthropic/claude-opus-5-5", confusing: [badRewrite] })]);
+test("aggregate: quotes off the block, changed option labels and card rewrites are rejected; the flag stays", () => {
+  const labelled = [...blocks.filter((b) => b.key !== "design/q-places"), { ...byKey("design/q-places"), text: `${byKey("design/q-places").text}\nShare one pair: at most 4 wait.` }];
+  const bads = [
+    spot({ quote: "Embabel keeps its own pair as approved" }),
+    spot({ quote: "Share one pair: at most 4 wait.", rewrite: "Sharing: at most 4 wait." }),
+    spot({ rewrite: "Embabel keeps its own pair, as you approved on 2 Dec." , quote: "Embabel keeps its own pair, as you approved on 2 Dec." }),
+  ];
+  const res = aggregate(labelled, [read("a--sol", { confusing: bads }), read("b--sol", { confusing: bads })]);
   assert.equal(res.flagged.length, 1);
   assert.equal(res.flagged[0].best, null);
-  assert.equal(res.flagged[0].rejectedRewrites.length, 2);
-  const good = aggregate(blocks, [read("thomas--sol", { confusing: [badRewrite, spot()] }), read("tired-engineer--opus", { model: "anthropic/claude-opus-5-5", confusing: [spot({ rewrite: "Embabel keeps its own two places for changes, as you approved on 2 Dec." })] })]);
-  assert.equal(good.flagged[0].best.by, "thomas--sol", "same quote from both; the shorter valid rewrite wins");
-  const html = reportHtml(good);
-  assert.match(html, /<details>/);
-  assert.match(html, /thomas \(openai\/gpt-6\.2-sol\); tired-engineer \(anthropic\/claude-opus-5-5\)/);
-  assert.doesNotMatch(reportHtml(aggregate(blocks, [read("a--sol", { confusing: [spot({ example: "<b>x</b>" })] }), read("b--sol", { confusing: [spot({ example: "<b>x</b>" })] })])), /<\/?b[>&]/, "reader text is escaped");
+  assert.deepEqual([...new Set(res.flagged[0].rejectedRewrites.map((r) => r.problem))], ["quote is not in this block's text", 'option label "Share one pair" changed', "rewrite repeats the quote"]);
+  const card = { key: "plan/change", quote: "Rebase #131 onto master at 86a39ed.", why: "?", rewrite: "Bring #131 up to date with master at 86a39ed.", example: "e" };
+  const c = aggregate(blocks, [read("a--sol", { confusing: [card] }), read("b--sol", { confusing: [card] })]);
+  assert.deepEqual([c.flagged[0].key, c.flagged[0].best, c.flagged[0].rejectedRewrites[0].problem], ["plan/change", null, "card content is not the panel's to rewrite"]);
 });
 
+test("fix 5: a finding without a safe rewrite names the missing fact and is shown, on cards too", () => {
+  const need = { key: "plan/change", quote: "Rebase #131 onto master at 86a39ed.", why: "what is a rebase?", rewrite: null, needs: "what rebasing changes for the merge" };
+  const placeNeed = spot({ rewrite: null, example: undefined, needs: "what a pair holds" });
+  const res = aggregate(blocks, [read("a--sol", { confusing: [need, placeNeed] }), read("b--sol", { confusing: [need, placeNeed] })]);
+  assert.deepEqual(res.rejected, []);
+  const card = res.flagged.find((f) => f.key === "plan/change");
+  assert.deepEqual(card.needs.map((n) => n.needs), ["what rebasing changes for the merge", "what rebasing changes for the merge"]);
+  assert.match(reportMarkdown(res), /Missing information \(a--sol\): what rebasing changes for the merge/);
+  assert.match(reportHtml(res), /Missing information: what a pair holds/);
+});
+
+test("fix 4: a keyed image is a block with its alt text and Decision", () => {
+  const b = extractBlocks(`<section atl-key="shots"><h2>Shots</h2><img atl-key="phone" atl-decide="Keep|Change" atl-rec="Keep" alt="Phone view of the cockpit" src="p.png"><p>After.</p></section>`);
+  assert.deepEqual(b.map((x) => [x.key, x.text, x.decide?.options ?? null]), [["shots", "Shots\nAfter.", null], ["shots/phone", "[image: Phone view of the cockpit]", ["Keep", "Change"]]]);
+  assert.match(extractBlocks(`<p atl-key="a">See <img alt="chart" src="c.png"> here</p>`)[0].text, /\[image: chart\]/, "an unkeyed image still reads as its alt text");
+});
+
+const finishRun = async (dir) => {
+  const page = path.join(dir, "page.html");
+  writeFileSync(page, PAGE);
+  return prepare(page, path.join(dir, "run"), { shots: false });
+};
+const answer = (m, id, over = {}) => { const slot = m.reads.find((r) => r.id === id); writeFileSync(slot.output, JSON.stringify({ ...read(id, { confusing: [spot()] }).data, runId: m.runId, persona: slot.persona, model: slot.model, ...over })); };
+
 test("aggregate: reads a prepared run directory, counting missing and non-JSON outputs as rejected", async () => {
-  const dir = mkdtempSync(path.join(process.env.PI_TMP ?? os.tmpdir(), "reader-panel-test-"));
+  const dir = tmp();
   try {
-    const page = path.join(dir, "page.html");
-    writeFileSync(page, PAGE);
-    const m = await prepare(page, path.join(dir, "run"), { shots: false });
-    writeFileSync(m.reads[0].output, "```json\n" + JSON.stringify(read("x", { confusing: [spot()] }).data) + "\n```");
-    writeFileSync(m.reads[1].output, JSON.stringify(read("y", { confusing: [spot()] }).data));
+    const m = await finishRun(dir);
+    writeFileSync(m.reads[0].output, "```json\n" + JSON.stringify({ ...read(m.reads[0].id, { confusing: [spot()] }).data, runId: m.runId, model: m.reads[0].model }) + "\n```");
+    answer(m, m.reads[1].id);
     writeFileSync(m.reads[2].output, "I could not finish.");
     const res = aggregateDir(path.join(dir, "run"));
     assert.equal(res.valid.length, 2);
     assert.equal(res.rejected.length, 10);
     assert.deepEqual(res.flagged.map((f) => f.key), ["design/q-places"]);
-    assert.match(readFileSync(path.join(dir, "run", "report.md"), "utf8"), /## design\/q-places: 2 readers/);
+    assert.match(readFileSync(path.join(dir, "run", "report.md"), "utf8"), /### design\/q-places: 2 readers/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("fix 2: each read must match its slot's persona and model (or a listed fallback); the report names the families covered", async () => {
+  const dir = tmp();
+  try {
+    const m = await finishRun(dir);
+    answer(m, "tired-engineer--sol");
+    answer(m, "tired-engineer--opus", { model: "openai/gpt-6.2-sol" });
+    answer(m, "adhd-engineer--opus", { persona: "thomas" });
+    answer(m, "tired-engineer--third", { model: "openai/gpt-6-luna" });
+    answer(m, "thomas--third", { model: "openai/gpt-6.2-sol" });
+    const res = aggregateDir(path.join(dir, "run"));
+    assert.deepEqual(res.valid.map((v) => v.id), ["tired-engineer--sol", "tired-engineer--third"]);
+    const why = Object.fromEntries(res.rejected.map((r) => [r.id, r.errors.join()]));
+    assert.match(why["tired-engineer--opus"], /model "openai\/gpt-6\.2-sol" is not this slot's/);
+    assert.match(why["adhd-engineer--opus"], /persona "thomas" is not this slot's adhd-engineer/);
+    assert.match(why["thomas--third"], /not this slot's/);
+    assert.deepEqual(res.families, ["openai"]);
+    assert.match(coverage(res), /^1 family: openai; incomplete \(1 model family, 3 wanted; 10 of 12 reads missing or invalid\)$/);
+    assert.match(readFileSync(path.join(dir, "run", "report.md"), "utf8"), /Families covered: 1 family: openai; incomplete/);
+    assert.ok(m.reads.find((r) => r.id === "thomas--third").fallbacks.includes("openai/gpt-6-luna"), "Luna is the accepted last fallback (A23)");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("fix 3: prepare refuses a used directory unless forced, force clears only its own files, and reads from another run are refused", async () => {
+  const dir = tmp();
+  try {
+    const old = await finishRun(dir);
+    answer(old, "thomas--sol");
+    writeFileSync(path.join(dir, "run", "notes.txt"), "mine");
+    await assert.rejects(prepare(path.join(dir, "page.html"), path.join(dir, "run"), { shots: false }), /not empty/);
+    const fresh = await prepare(path.join(dir, "page.html"), path.join(dir, "run"), { shots: false, force: true });
+    assert.notEqual(fresh.runId, old.runId);
+    assert.equal(readFileSync(path.join(dir, "run", "notes.txt"), "utf8"), "mine", "a file prepare did not write stays");
+    assert.equal(existsSync(path.join(dir, "run", "reads", "thomas--sol.json")), false, "old reads are gone");
+    assert.match(readFileSync(fresh.reads[0].prompt, "utf8"), new RegExp(`"runId": "${fresh.runId}"`));
+    answer(fresh, "thomas--sol", { runId: old.runId });
+    answer(fresh, "thomas--opus");
+    const res = aggregateDir(path.join(dir, "run"));
+    assert.deepEqual(res.valid.map((v) => v.id), ["thomas--opus"]);
+    assert.match(res.rejected.find((r) => r.id === "thomas--sol").errors.join(), /stale: from another run/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("fix 6: the Thomas persona and README describe behaviour, with no quoted chat phrases", () => {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const thomas = readFileSync(path.join(here, "prompts", "thomas.md"), "utf8");
+  assert.doesNotMatch(thomas, /["“”]|what\?|explain simpler|from scratch/i);
+  const persona = readFileSync(path.join(here, "README.md"), "utf8").split("\n").filter((l, i, all) => all.slice(0, i + 1).some((x) => x.includes("**Personas**")) && !all.slice(0, i).some((x) => x.includes("**Models**"))).join("\n");
+  assert.ok(persona.includes("`thomas`"));
+  assert.doesNotMatch(persona, /["“”]|what\?|explain simpler|from scratch/i);
+});
+
+test("aggregate: the report escapes reader text and names who flagged", () => {
+  const html = reportHtml(aggregate(blocks, [read("thomas--sol", { confusing: [spot({ example: "<b>x</b>" })] }), read("tired-engineer--opus", { model: "anthropic/claude-opus-5-5", confusing: [spot({ example: "<b>x</b>" })] })]));
+  assert.match(html, /<details>/);
+  assert.match(html, /thomas \(openai\/gpt-6\.2-sol\); tired-engineer \(anthropic\/claude-opus-5-5\)/);
+  assert.doesNotMatch(html, /<\/?b[>&]/, "reader text is escaped");
 });

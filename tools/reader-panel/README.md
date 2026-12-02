@@ -1,19 +1,27 @@
 # Reader panel
 
 Before Thomas sees an Atelier Page, twelve model reads judge it as four kinds of reader and say where they get
-lost, with the exact words, a simpler rewrite and a concrete example. The panel proposes wording and examples
-only; code rejects any rewrite that changes a number, an id, an option label, or card content.
+lost, with the exact words, a simpler rewrite and a concrete example, or the fact the page is missing. The panel
+proposes wording and examples only. Code rejects a rewrite whose quote is not on the Page, that changes an option
+label, or that targets card content, and warns beside a rewrite that drops or adds a number or id. No check proves a
+rewrite keeps the meaning, so the report calls each one suggested wording to check.
 
 - **Personas** (`prompts/<id>.md`): `tired-engineer` (two minutes at 09:00), `adhd-engineer` (skims, one action per
-  block), `context-switcher` (remembers nothing, every label explained where it appears), `thomas` (his "what?",
-  "explain simpler with examples" and "explain it from scratch" patterns from PI WEB logs, and his written
-  readability rules; patterns only, no quotes).
+  block), `context-switcher` (remembers nothing, every label explained where it appears), `thomas` (how he reacts
+  in his PI WEB chats, described as behaviour: he stops at unexplained labels, asks for examples when choices are
+  shorthand, asks for a fresh start when a text begins mid-story; plus his written readability rules).
 - **Models**: one per family, `openai/gpt-6.2-sol`, `anthropic/claude-opus-5-5`, and `meta/muse-ember-1.0`. Luna is
   OpenAI like Sol (`packages/pi-execution-adapter/src/model-family.js`), so it would not add a family. When Ember is
   unavailable, launch the third slot's first fallback that runs: `xai-auth/grok-4.7`, then
-  `antigravity-acp/gemini-4-argon`. The report names each read's model and family.
-- **Flag rule**: a block is flagged when at least 2 of the 12 reads mark it confusing or rate its Decision's
-  confidence at 2 or less. Its best rewrite is the shortest valid one for the quote most readers stumbled on.
+  `antigravity-acp/gemini-4-argon`, then `openai/gpt-6-luna` (accepted by the owner when no third family runs,
+  decision A23). The report names each read's model, lists the families covered, and marks the panel incomplete
+  with fewer than 3 families or any read missing or invalid.
+- **Flag rule**: a read counts against a block when it marks the block confusing or rates its Decision's confidence
+  at 2 or less. A block is flagged when a strict majority of valid reads count against it; blocks with at least 2
+  reads but no majority are listed under "optional review". Both lists are ranked by agreement. A block's suggested
+  wording is the one for the quote most readers stumbled on, with the fewest number warnings, then the shortest.
+- **Missing information**: a reader may return `rewrite: null` with `needs: "<missing fact>"` when no simpler
+  wording works without information the page lacks; the report lists these, card content included.
 
 ## Run the panel (lead)
 
@@ -25,7 +33,9 @@ only; code rejects any rewrite that changes a number, an id, an option label, or
 
    It writes `page.txt` (visible text, one `[atl-key]` section per Key), `blocks.json`, phone and desktop
    screenshots (first screen and whole page, via `agent-browser`; skipped with a warning when no browser runs, or
-   with `--no-screenshots`), `prompts/<persona>--<slot>.md` for the 12 reads, and `manifest.json`.
+   with `--no-screenshots`), `prompts/<persona>--<slot>.md` for the 12 reads, and `manifest.json` with a new
+   `runId` that each reader copies into its answer. It refuses a non-empty `<run-dir>`; `--force` first removes only
+   what `prepare` writes there, including `reads/`, so old answers never mix with a new run.
 2. Launch the 12 reads as background Subagents, one per `manifest.json` `reads[]` entry, all in one tool batch:
    `subagent` with `profile: "plain"`, `cognitiveRole: "routine"`, `modelOverride: <read.model>`,
    `effort: "medium"`, `background: true`, and the task
@@ -40,7 +50,9 @@ only; code rejects any rewrite that changes a number, an id, an option label, or
    ```
 
    It writes `report.md`, `report.html` (a folded `<section atl-key="reader-panel">` to paste into the Page) and
-   `report.json`, and prints the flagged Keys. Reads that break the answer schema are rejected whole and listed.
+   `report.json`, and prints the flagged and optional Keys and the families covered. A read is rejected whole and
+   listed when it breaks the answer schema, comes from another run (`runId`), or names a persona or model that is
+   not its slot's (slot model or a listed fallback).
 4. Rewrite each flagged block on the Page before Thomas reads it, using the best rewrite or your own better
    wording; keep facts, option labels and Keys. Re-run the panel when you changed a Decision's text.
 

@@ -29,6 +29,9 @@ For each confusing spot propose **wording and an example only**:
   facts, option labels, `atl-key`s, or the content of plan and result cards (blocks inside a card may be flagged,
   but their rewrite will be discarded).
 - `example`: one concrete example, using the page's real items where possible, that would make the spot clear.
+- When no simpler version is possible without a fact the page does not give, do not guess: set `rewrite` to `null`
+  and name the missing fact in `needs` (for example, what a term means or what happens after a choice). Use this
+  for plan and result cards too.
 
 Flag nothing that is clear to you. An empty `confusing` list is a valid answer.
 
@@ -39,6 +42,7 @@ Write exactly one JSON object, no prose, to `{{output}}` with your write tool, t
 
 ```json
 {
+  "runId": "{{runId}}",
   "persona": "{{personaId}}",
   "model": "<the model id named in your task, else {{model}}>",
   "needsYouFirst": "In one sentence: what this page asks you to do first.",
@@ -51,11 +55,13 @@ Write exactly one JSON object, no prose, to `{{output}}` with your write tool, t
     }
   ],
   "confusing": [
-    { "key": "<atl-key>", "quote": "<exact words>", "why": "Why you got lost.", "rewrite": "<simpler words>", "example": "<concrete example>" }
+    { "key": "<atl-key>", "quote": "<exact words>", "why": "Why you got lost.", "rewrite": "<simpler words>", "example": "<concrete example>" },
+    { "key": "<atl-key>", "quote": "<exact words>", "why": "Why you got lost.", "rewrite": null, "needs": "<the fact the page is missing>" }
   ]
 }
 ```
 
+- `runId`: copy it exactly; it ties your answer to this version of the page.
 - `decisions`: one entry for every Decision listed below, each with all its options in the listed order.
 - `confidence`: an integer 1 to 5: how sure you are that you understood what this Decision decides and what each
   option leads to (1 = no idea, 5 = could explain it to someone else).
