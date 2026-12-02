@@ -19,7 +19,7 @@
   </array>
   <key>EnvironmentVariables</key>
   <dict>
-    <!-- gh must be on PATH; `workstreams` is optional (the repo's workstreams.mjs is the fallback). -->
+    <!-- gh must be on PATH; the Workstream store is read as a file, not through the workstreams CLI. -->
     <key>PATH</key>
     <string>/etc/profiles/per-user/tschuehly/bin:/run/current-system/sw/bin:/opt/homebrew/bin:/usr/bin:/bin</string>
   </dict>
