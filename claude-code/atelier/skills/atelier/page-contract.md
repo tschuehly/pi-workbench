@@ -19,6 +19,8 @@
     measured, the rest were not. A view "not reached" was not measured; Coverage says what was not exercised.
   The full report and screenshots sit in `$PI_TMP`; have the screenshots inspected visually before handing the Page
   to the owner.
+- To learn where readers get lost before Thomas reads a Page (the morning cockpit does this), run the reader panel:
+  `../../tools/reader-panel/README.md`, "Run the panel". It launches 12 persona reads and flags blocks to rewrite.
 - Before reporting a Page (or any UI work) ready, run `node scripts/check-layout.mjs <url|file>` (path relative to
   this skill): it screenshots 390×844 and 1440×900 and lists clipped, truncated and overflowing elements (exit 1).
   Fix each real one and look at both screenshots.
