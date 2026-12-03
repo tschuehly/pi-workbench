@@ -30,6 +30,7 @@ client reuses PI WEB runtime without adopting the PI WEB application shell.
 | Atelier as a Claude Code plugin (copies synced from `extensions/atelier`) | `claude-code/`, `.claude-plugin/marketplace.json` |
 | Pi lifecycle, usage, and child-lineage telemetry | `extensions/telemetry/`, `packages/pi-execution-adapter/` |
 | Session-log inventory and conversation extraction | `tools/session-logs/README.md` |
+| Persona reader panel that flags hard-to-read Atelier Page blocks | `tools/reader-panel/README.md` |
 | Owner re-entry orientation for Chats and Workstreams | `skills/orient/` |
 | Lead-session provider-input and skill-access audit | `extensions/agent-audit/`, `tools/agent-audit/` |
 | Pi and PI WEB configuration templates | `config/` |
